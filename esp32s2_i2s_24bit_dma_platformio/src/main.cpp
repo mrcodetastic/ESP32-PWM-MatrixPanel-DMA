@@ -136,14 +136,15 @@ void output_task(void *arg) {
       const unsigned psram_free  = (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
       const unsigned psram_total = (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
 
-      Serial.printf("Free internal SRAM heap available: %u bytes (of %u bytes)\n", sram_free, sram_total);
-      Serial.printf("Free PSRAM heap available: %u bytes (of %u bytes)\n", psram_free, psram_total);
-      Serial.printf("I2S DMA out_eof interrupt count is: %d\n", get_interrupt_count());
-
-      // If you don't have the delay, the main core thread will never get time again.
-      for (int i = 4; i >= 0; i--) { // wait 10 seconds
-          vTaskDelay(1000 / portTICK_PERIOD_MS);
+      if (Serial) {
+          Serial.printf("Free internal SRAM heap available: %u bytes (of %u bytes)\r\n", sram_free, sram_total);
+          Serial.printf("Free PSRAM heap available: %u bytes (of %u bytes)\r\n", psram_free, psram_total);
+          Serial.printf("I2S DMA out_eof interrupt count is: %d\r\n", get_interrupt_count());
+          Serial.flush();
       }
+
+      // Yield so other tasks (e.g. graphics task) keep running.
+      vTaskDelay(pdMS_TO_TICKS(5000));
     }
 } // end output_task
 
@@ -362,11 +363,10 @@ void rgb_loop_task(void *arg) {
 void setup()
 {
 
-    /* 
-     * Serial.begin(115200) in setup() is redundant with ARDUINO_USB_CDC_ON_BOOT=1, the core's main.cpp already calls Serial.begin() 
-     * and USB.begin() before setup() runs. Calling it again is harmless, but it is not what makes the port work.
-     */
-    //Serial.begin(115200); 
+    // Ensure native USB-CDC (TinyUSB) is started on ESP32-S2.
+    // Harmless when ARDUINO_USB_CDC_ON_BOOT=1 already initializes it before setup().
+    Serial.begin(115200);
+    Serial.setTxTimeoutMs(100);    // avoid blocking indefinitely if the host disconnects
     Serial.setDebugOutput(true);   // optional: routes ESP_LOGx to the USB CDC
 
     // USB CDC enumerates asynchronously. Wait (bounded) for the host to open the

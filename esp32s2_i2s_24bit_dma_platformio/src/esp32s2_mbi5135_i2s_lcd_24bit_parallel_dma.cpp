@@ -545,8 +545,9 @@
 
 
 #ifdef MBI_OUTPUT_IN_PSRAM
-        // External (PSRAM) DMA wants a real burst size, otherwise throughput collapses.
-        dev->lc_conf.ext_mem_bk_size = 2; // 32 byte external memory access
+        // External (PSRAM) DMA block size: 0 = 16 B, 1 = 32 B, 2 = 64 B.
+        // Match dma_alignment_bytes = 32 in i2s_dma_buff_allocate().
+        dev->lc_conf.ext_mem_bk_size = 1; // 32 byte external memory access
 #else
         dev->lc_conf.ext_mem_bk_size = 0;
 #endif
@@ -800,8 +801,9 @@
     {
       auto dev = getDev();
 
-      // Configure DMA burst mode
-      dev->lc_conf.val = I2S_OUT_DATA_BURST_EN | I2S_OUTDSCR_BURST_EN;
+      // Configure DMA burst mode (preserve ext_mem_bk_size set in i2s_lcd_mode_setup)
+      dev->lc_conf.out_data_burst_en = 1;
+      dev->lc_conf.outdscr_burst_en = 1;
      
 
       while (!dev->state.tx_idle);
@@ -825,8 +827,9 @@
     {
       auto dev = getDev();
 
-      // Configure DMA burst mode
-      dev->lc_conf.val = I2S_OUT_DATA_BURST_EN | I2S_OUTDSCR_BURST_EN;      
+      // Configure DMA burst mode (preserve ext_mem_bk_size set in i2s_lcd_mode_setup)
+      dev->lc_conf.out_data_burst_en = 1;
+      dev->lc_conf.outdscr_burst_en = 1;      
 
       while (!dev->state.tx_idle);
       dev->conf.tx_start = 0;

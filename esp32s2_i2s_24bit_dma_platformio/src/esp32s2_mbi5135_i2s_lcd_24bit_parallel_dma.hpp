@@ -24,7 +24,9 @@
 
 #include <soc/i2s_periph.h> //includes struct and reg
 
-#define DMA_MAX (4096-4)
+// Must be <= 4092 (12-bit DMA size limit) and aligned to both 3-byte out24v2
+// entries and 32/64-byte PSRAM EDMA block sizes (lcm(3, 64) = 192; 21 * 192 = 4032).
+#define DMA_MAX 4032
 
 // The type used for this SoC
 #define HUB75_DMA_DESCRIPTOR_T lldesc_t
