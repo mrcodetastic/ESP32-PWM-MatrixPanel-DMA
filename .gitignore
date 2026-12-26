@@ -2,3 +2,5 @@
 .vscode
 
 test/test_spwm_encoder
+__pycache__/
+*.pyc
