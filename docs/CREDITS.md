@@ -9,10 +9,10 @@ Because portions of this unified library were designed and drafted with AI assis
 ## 1. S-PWM Protocol Reverse Engineering & Register Catalogs
 
 - **[board707/DMD_STM32](https://github.com/board707/DMD_STM32)** *(GPL-3.0)* — **Dmitry (@board707)**
-  - Pioneered the 3-group classification of S-PWM drivers (Group A: `FM6353`/`ICND2153`; Group B: `FM6363`; Group C: `DP3264`/`ICND2055`/`FM6373`/`SM16380SH`/`ICND1065L`).
-  - Created the original **interactive sPWM register finder (`register_test`)** and curated the GPL-3.0 per-chip / per-scan register profile catalog (`register_test/profiles/*`) from which our built-in profiles in [`src/spwm_profiles.cpp`](../src/spwm_profiles.cpp) and importer in [`tools/import_spwm_profiles.py`](../tools/import_spwm_profiles.py) are derived.
+  - Pioneered the 3-group classification of S-PWM drivers (Group A: `FM6353`/`ICND2153`; Group B: `FM6363`; Group C: `DP3264`/`ICND2055`/`FM6373`/`SM16380SH`/`ICND1065L`), hosts the GPL-3.0 `DMD_STM32` repository and register profiles, and contributed foundational HUB75 pixel pattern descriptions for 4- and 8-scan matrices.
 
 - **[kingdo9/rpi-rgb-led-matrix_pwm_experiment](https://github.com/kingdo9/rpi-rgb-led-matrix_pwm_experiment)** *(GPL-2.0)* — **@kingdo9**
+  - Created the original **interactive sPWM register finder (`register_test`)** (contributed via PR to `board707/DMD_STM32`) and its per-chip / per-scan register profile catalog (`register_test/profiles/*`), from which our built-in profiles in [`src/spwm_profiles.cpp`](../src/spwm_profiles.cpp) and importer in [`tools/import_spwm_profiles.py`](../tools/import_spwm_profiles.py) are derived.
   - Documented declarative `SPWM_Panel_Settings`, init scripts (`LAT` bursts + unlock/lock `0x00AA`/`0x01AA`/`0x0055`/`0x0155` + rotating RGB register framing), `SM16380SH` `0xF003` framing, sparse 172-column `ICND1065L` slot skipping, and Demo 15 diagnostic scenes (`GRADIENT`, `ALIGN`, `TEXTSCROLL`, `TEAR`).
 
 - **[hzeller/rpi-rgb-led-matrix Issue #1866](https://github.com/hzeller/rpi-rgb-led-matrix/issues/1866)** — **Henner Zeller (@hzeller), @board707, @kingdo9, @marcmerlin, @CamelCaseName, @edozan-a11y, and community contributors**
