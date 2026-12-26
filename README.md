@@ -1,27 +1,59 @@
-## Using a 78 x 78 pixel MBI5153GP based PWM LED MatrixPanel with a ESP32-S2 or S3.
-![image](https://github.com/mrcodetastic/ESP32S3-MBI5153-DMG1075-DMA/assets/12006953/55241e2b-edfa-4dc6-80c6-e6e21618c9ec)
+# ESP32-PWM-MatrixPanel-DMA
 
-Uses PWM based chip that takes 16 bits sent in a series for every pixel in the relevant chain.
+A unified hardware-DMA library for **S-PWM (Scrambled-PWM / embedded-SRAM) HUB75E LED matrix panels** on **ESP32-S3**, **ESP32-P4**, **ESP32-S2**, and **Classic ESP32**.
 
-More info on the panels here: https://led.limehouselabs.org/docs/tiles/dmg1083/
+Modern high-refresh (3,840 Hz+) P2.5 / P2.0 / P1.86 HUB75E panels use embedded-PWM column drivers such as `FM6373`, `SM16380SA/SH`, `DP3264`, `ICND2055`, `ICND1065L`, `FM6363`, `FM6353`, `ICND2153`, and `MBI5153` that **do not work** with standard BCM HUB75 libraries like `ESP32-HUB75-MatrixPanel-DMA`. This library drives all three S-PWM signaling families over a single 16-bit parallel DMA bus with zero-tear, flicker-free refresh and an interactive **S-PWM Register Finder**.
 
-## Software and Hardware implementation(s)
-There are two hardware implementations for this LED panel, as one implementation isn't enough for me. As these two Espressif MCU’s have different capabilities and constraints, the software implementations are different. 
+> **Status:** Core protocol encoders, row multiplexers, Register Finder, and native PC waveform tests are complete and verified. Hardware HALs for ESP32-S3 (`LCD_CAM` + GDMA), ESP32-P4 (`PARLIO` + AXI-GDMA), ESP32-S2 (`I2S0` LCD), and Classic ESP32 (`I2S1` SRAM bounce-ring) are implemented and ready for community glass testing across panel variants.
 
-tl/dr - The ESP32-S3 is the best device to use of the two implementations. However, the ESP32-S2 is super cheap to buy and does the job depending on your needs. 
+---
 
-![image](MBI5153/implementations.jpg)
+## Supported S-PWM Column & Row Driver ICs
 
-### ESP32-S2: I2S LCD mode, 24-bit parallel DMA
+| Timing Group | Column Driver ICs | Scan / PWM Signaling |
+| :--- | :--- | :--- |
+| **Group A** | `MBI5153` / `MBI5152`, `FM6353`, `ICND2153`, `ICN2053` | `OE` (`GCLK`) drives PWM & row counting; `CLK` (`DCLK`) shifts data only |
+| **Group B** | `FM6363`, `FM6363B`, `FM6363C` | Continuous `CLK` for PWM + 74-pulse `OE` packet per row |
+| **Group C** | `FM6373` / `FM6373D`, `SM16380SA` / `SM16380SH`, `DP3264` / `DP3269` / `DP3364`, `ICND2055`, `ICND1065L` | Continuous `CLK` for PWM + single `4-CLK` `OE` row trigger + seamless scan-during-upload |
 
-The [`esp32s2_i2s_24bit_dma_platformio`](esp32s2_i2s_24bit_dma_platformio/) implementation turns the S2's I2S peripheral into a parallel signal engine by using its LCD mode. A circular DMA buffer contains successive 24-bit GPIO states: the 12 colour data lanes plus DCLK, LAT, GCLK, and row-address signals. Once set up, I2S and DMA continuously replay the stream; software prepares pixel values in that buffer rather than bit-banging every edge. The buffer can be placed in internal SRAM or PSRAM, with the expected trade-off in available capacity and achievable clock rate.
+**Supported Row Multiplexers:**
+- Binary `A..E` decoders (`74HC138`, `SM5166P/PF`, `TC7258`, `TC7262G`)
+- 3-wire shift-register decoders (`DP32019B`, `DP32020A/B`, `TC7559KB`, `SM5368`, `HX6158HSP`) — Type 1, Type 2, and 2-wire variants.
 
-This is a wonderfully audacious use of a peripheral most people associate with audio: one I2S stream becomes a complete, carefully timed panel-refresh machine. It is also a relatively compact way to make an inexpensive ESP32-S2 do a surprising amount of work.
+---
 
-### ESP32-S3: LCD_CAM/GDMA for pixels, GPSPI2 DMA for scan timing
+## Documentation
 
-The [`esp32s3_gdma_lcd_gspi2_dma_platformio`](esp32s3_gdma_lcd_gspi2_dma_platformio/) implementation gives the two jobs to different S3 peripherals. LCD_CAM, fed by GDMA, shifts packed 16-bit grayscale pixel data and latch signals across the parallel outputs. GPSPI2, using an octal-mode segmented DMA loop, generates the repeating GCLK and row-address stream. At a frame boundary the scan stream is stopped, a separate transfer produces the MBI Vsync/latch sequence, and the scan stream is restarted. The CPU prepares image data and coordinates the frame update while the peripherals handle the repetitive, timing-sensitive traffic.
+- **[Architecture Overview](docs/ARCHITECTURE.md)** — Layered design, 16-bit parallel word map, Descriptor-Chain Splicing flow diagrams, and Bounce-Ring architecture.
+- **[How to Use Guide](docs/HOW_TO_USE.md)** — Wiring, level shifting, PlatformIO / Arduino / ESP-IDF install, Quick Start, Interactive Register Finder, NovaStar `.rcfgx` importing, and troubleshooting.
+- **[Credits & Attribution](docs/CREDITS.md)** — Full acknowledgments and licenses for the community libraries, reverse-engineering threads, and register catalogs this project builds upon.
 
-This is an even more elaborate and frankly brilliant bit of peripheral choreography: LCD_CAM and SPI are being pressed into service as deterministic signal generators, with DMA doing the heavy lifting. The S3 implementation is more capable, but its GPSPI2 path also leans on private ESP-IDF internals, so it is more version-sensitive than a tidy public-API library would be.
+---
 
-Both approaches are technically delightful solutions to a very specific hardware puzzle. They are also, in the grand scheme of things, gloriously irrelevant: these are junk panels. There is no sensible product roadmap hiding here—just an unreasonable amount of engineering spent making dubious panels display pixels properly. Consider the implementations experiments and demonstrations of what the ESP32 peripherals can do, not general-purpose drivers or an argument for buying these panels.
+## Tools & Examples
+
+- **Examples:**
+  - [`examples/Basic/Basic.ino`](examples/Basic/Basic.ino) — RGB888 animated gradient quick start.
+  - [`examples/GFX_Text/GFX_Text.ino`](examples/GFX_Text/GFX_Text.ino) — `Adafruit_GFX` scrolling text & shapes.
+  - [`examples/Chained_Panels/Chained_Panels.ino`](examples/Chained_Panels/Chained_Panels.ino) — Multi-panel chained / serpentine layout.
+  - [`examples/SPWM_Register_Finder/SPWM_Register_Finder.ino`](examples/SPWM_Register_Finder/SPWM_Register_Finder.ino) — Interactive Serial CLI + BOOT button register & timing finder with NVS persistence and C++ preset export.
+  - [`examples/SPWM_Web_Studio/SPWM_Web_Studio.ino`](examples/SPWM_Web_Studio/SPWM_Web_Studio.ino) — Wi-Fi SoftAP browser bring-up studio (`http://192.168.4.1`) with live custom hex register testing.
+- **Host Tools:**
+  - [`tools/spwm_rcfgx_and_waveform_studio.html`](tools/spwm_rcfgx_and_waveform_studio.html) — Standalone offline browser NovaStar `.rcfgx` converter & 16-bit waveform visualizer.
+  - [`tools/import_spwm_profiles.py`](tools/import_spwm_profiles.py) — Python CLI importer for `DMD_STM32` profile headers and NovaStar `.rcfgx` XML files.
+- **Native PC Unit Tests:**
+  - Run `make -C test test` to verify Group A/B/C framing, OE pulse counts, row-mux look-ahead, sparse columns, and Register Finder end-to-end.
+
+---
+
+## Legacy 20-Pin `MBI5153GP` Prototypes (`extras/`)
+
+The original 78×78 4-quarter (20-pin) DMG1083 `MBI5153GP` hardware experiments are preserved under [`extras/`](extras/):
+- [`extras/esp32s2_i2s_24bit_dma_platformio_v1`](extras/esp32s2_i2s_24bit_dma_platformio_v1) & [`v2`](extras/esp32s2_i2s_24bit_dma_platformio_v2) — ESP32-S2 `I2S0` 24-bit parallel DMA (SRAM & PSRAM).
+- [`extras/esp32s3_gdma_lcd_gspi2_dma_platformio`](extras/esp32s3_gdma_lcd_gspi2_dma_platformio) — ESP32-S3 `LCD_CAM` 16-bit + `GPSPI2` octal segmented DMA.
+- [`extras/esp32p4_parlio_24bit_dma_platformio`](extras/esp32p4_parlio_24bit_dma_platformio) — ESP32-P4 `LCD_CAM` 24-bit AXI-GDMA (+ BitScrambler test).
+- [`MBI5153/`](MBI5153/) — `MBI5153GP` datasheets and `DCLK` vs `GCLK` timing notes.
+
+## License
+
+Licensed under **GPL-3.0-or-later** — see [`LICENSE`](LICENSE).

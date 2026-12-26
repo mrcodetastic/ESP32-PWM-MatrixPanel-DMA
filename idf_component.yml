@@ -1,0 +1,6 @@
+version: "1.0.0"
+description: "Unified hardware DMA driver for S-PWM HUB75E LED matrix panels on ESP32-S3, ESP32-P4, ESP32-S2, and ESP32"
+url: "https://github.com/mrcodetastic/ESP32-PWM-MatrixPanel-DMA"
+dependencies:
+  idf:
+    version: ">=5.1.0"

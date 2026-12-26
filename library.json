@@ -1,0 +1,35 @@
+{
+  "name": "ESP32-PWM-MatrixPanel-DMA",
+  "version": "1.0.0",
+  "description": "Unified hardware DMA library for S-PWM (Scrambled-PWM / embedded-SRAM) HUB75E LED matrix panels on ESP32-S3, ESP32-P4, ESP32-S2, and ESP32. Supports FM6373, SM16380, DP3264, ICND2055, ICND1065L, FM6363, FM6353, ICN2153, MBI5153, and ICN2053 with an interactive sPWM Register Finder.",
+  "keywords": "esp32, esp32-s3, esp32-p4, esp32-s2, hub75, hub75e, spwm, pwm, led, matrix, dma, lcd_cam, parlio, fm6373, sm16380, dp3264, icn2055, icnd1065l, fm6363, fm6353, mbi5153",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mrcodetastic/ESP32-PWM-MatrixPanel-DMA.git"
+  },
+  "authors": [
+    {
+      "name": "mrcodetastic",
+      "url": "https://github.com/mrcodetastic",
+      "maintainer": true
+    }
+  ],
+  "license": "GPL-3.0-or-later",
+  "frameworks": [
+    "arduino",
+    "espidf"
+  ],
+  "platforms": [
+    "espressif32"
+  ],
+  "headers": "ESP32-SPWM-MatrixPanel-DMA.h",
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src",
+    "srcFilter": [
+      "+<*.cpp>",
+      "+<hal/*.cpp>",
+      "-<hal/spwm_hal_host_stub.cpp>"
+    ]
+  }
+}

@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ESP32 S-PWM .rcfgx Converter &amp; Waveform Studio</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #161d26; --border: #283444;
+    --text: #e6edf3; --muted: #8b9bb0; --accent: #4aa3ff;
+    --green: #3fb950; --amber: #d29922; --red: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 16px 24px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+  header h1 { margin: 0; font-size: 1.15rem; }
+  header span { color: var(--muted); font-size: 0.85rem; }
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; padding: 16px 24px; max-width: 1440px; margin: 0 auto; }
+  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  h2 { margin: 0 0 12px; font-size: 1rem; color: var(--accent); }
+  label { display: block; font-size: 0.82rem; color: var(--muted); margin: 8px 0 4px; }
+  select, input, textarea { width: 100%; background: #0c1015; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-family: ui-monospace, monospace; font-size: 0.85rem; }
+  textarea { min-height: 140px; resize: vertical; }
+  .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  button { margin-top: 10px; background: var(--accent); color: #08121d; border: none; border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+  button.secondary { background: #263342; color: var(--text); margin-left: 6px; }
+  canvas { width: 100%; height: 290px; background: #090d12; border: 1px solid var(--border); border-radius: 8px; display: block; }
+  .full { grid-column: 1 / -1; }
+  .hint { font-size: 0.8rem; color: var(--muted); margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ESP32-PWM-MatrixPanel-DMA — S-PWM .rcfgx Converter &amp; Waveform Studio</h1>
+  <span>Offline tool · GPL-3.0-or-later</span>
+</header>
+<main>
+  <section>
+    <h2>1. NovaStar .rcfgx / Raw Hex Register Converter</h2>
+    <div class="row">
+      <div>
+        <label>Chip Family</label>
+        <select id="chip">
+          <option value="FM6373">FM6373 (Group C)</option>
+          <option value="SM16380">SM16380SA/SH (Group C)</option>
+          <option value="DP3264">DP3264/DP3364 (Group C)</option>
+          <option value="ICND2055">ICND2055 (Group C)</option>
+          <option value="ICND1065L">ICND1065L (Group C)</option>
+          <option value="FM6363">FM6363 (Group B)</option>
+          <option value="FM6353">FM6353/ICN2153 (Group A)</option>
+          <option value="MBI5153">MBI5153GP (Group A)</option>
+        </select>
+      </div>
+      <div>
+        <label>Scan Lines (1/N)</label>
+        <input id="scan" type="number" value="32" min="2" max="64" />
+      </div>
+      <div>
+        <label>MSB Bit (12..16)</label>
+        <input id="msb" type="number" value="14" min="11" max="16" />
+      </div>
+    </div>
+    <label>Load .rcfgx XML or paste hex register lines (1 line = broadcast, 3 lines = R / G / B)</label>
+    <input type="file" id="fileInput" accept=".rcfgx,.xml,.txt,.h" />
+    <textarea id="rawInput" placeholder="Example: 0000 0100 021f 033f 0402 0508 ..."></textarea>
+    <div>
+      <button id="convertBtn">Generate C++ RegisterProfile</button>
+      <button id="copyBtn" class="secondary">Copy C++ Output</button>
+    </div>
+    <p class="hint">Tip: If your AliExpress seller sends a NovaStar <code>.rcfgx</code> file, drop it above to extract 16-bit R/G/B register tables for <code>SpwmMatrixPanel::setRegisterProfile()</code>.</p>
+  </section>
+
+  <section>
+    <h2>2. Generated C++ Preset</h2>
+    <textarea id="cppOutput" readonly style="min-height: 280px;"></textarea>
+  </section>
+
+  <section class="full">
+    <h2>3. 16-Bit Parallel DMA Scan &amp; Row-Mux Timing Visualizer</h2>
+    <div class="row" style="grid-template-columns: repeat(4, 1fr); margin-bottom: 10px;">
+      <div>
+        <label>Timing Group</label>
+        <select id="visGroup">
+          <option value="C">Group C — FM6373 / SM16380 (DCLK + 4-CLK OE)</option>
+          <option value="B">Group B — FM6363 (DCLK + 74-OE Packet)</option>
+          <option value="A">Group A — MBI5153 / FM6353 (GCLK-PWM, DCLK=0 idle)</option>
+        </select>
+      </div>
+      <div>
+        <label>Row Mux IC</label>
+        <select id="visMux">
+          <option value="BIN">Binary A..E (SM5166 / 74HC138)</option>
+          <option value="SR1">Shift-Reg Type 1 (DP32019B / SM5368)</option>
+          <option value="SR2">Shift-Reg Type 2 (TC7559KB / DP32020A)</option>
+        </select>
+      </div>
+      <div>
+        <label>Clocks / Row</label>
+        <input id="visClks" type="number" value="64" min="24" max="256" />
+      </div>
+      <div>
+        <label>Mux Look-Ahead (CLKs)</label>
+        <input id="visLook" type="number" value="16" min="4" max="48" />
+      </div>
+    </div>
+    <canvas id="wave" width="1280" height="290"></canvas>
+    <p class="hint">Shows 2 consecutive scan rows (Row 31 &rarr; Row 0 wrap) across CLK (Bit 13), OE/GCLK (Bit 12), LAT (Bit 11), and Row Mux pins A/B/C.</p>
+  </section>
+</main>
+<script>
+function extractHexWords(str) {
+  const m = str.match(/\b(?:0x)?[0-9a-fA-F]{4}\b/g) || [];
+  return m.map(x => parseInt(x.replace(/^0x/i, ''), 16));
+}
+
+document.getElementById('fileInput').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const text = await f.text();
+  if (text.trim().startsWith('<')) {
+    const doc = new DOMParser().parseFromString(text, 'application/xml');
+    const found = [];
+    for (const el of doc.querySelectorAll('*')) {
+      const t = el.tagName.toLowerCase();
+      if (t.includes('reg') || t.includes('chip') || t.includes('cfg')) {
+        const w = extractHexWords(el.textContent || '');
+        if (w.length >= 5) found.push(w.slice(0, 48).map(v => v.toString(16).padStart(4, '0')).join(' '));
+      }
+    }
+    document.getElementById('rawInput').value = found.slice(0, 3).join('\n') || text;
+  } else {
+    document.getElementById('rawInput').value = text;
+  }
+  convert();
+});
+
+function convert() {
+  const chip = document.getElementById('chip').value;
+  const scan = parseInt(document.getElementById('scan').value, 10) || 32;
+  const msb = parseInt(document.getElementById('msb').value, 10) || 14;
+  const lines = document.getElementById('rawInput').value.split(/\r?\n/).map(extractHexWords).filter(a => a.length > 0);
+  if (!lines.length) {
+    document.getElementById('cppOutput').value = '// Paste 4-digit hex register words or load a .rcfgx file.';
+    return;
+  }
+  const r = lines[0].slice(0, 48);
+  const g = (lines[1] || lines[0]).slice(0, 48);
+  const b = (lines[2] || lines[0]).slice(0, 48);
+  const n = Math.min(r.length, g.length, b.length);
+  const fmt = arr => arr.slice(0, n).map(v => '0x' + v.toString(16).padStart(4, '0')).join(', ');
+  document.getElementById('cppOutput').value =
+`static const spwm::RegisterProfile kCustomProfile = {
+  900, spwm::ChipType::${chip}, ${scan}, ${n}, ${msb}, "Custom .rcfgx Import",
+  { ${fmt(r)} },
+  { ${fmt(g)} },
+  { ${fmt(b)} }
+};`;
+}
+
+document.getElementById('convertBtn').onclick = convert;
+document.getElementById('copyBtn').onclick = () => navigator.clipboard.writeText(document.getElementById('cppOutput').value);
+
+function drawWave() {
+  const cv = document.getElementById('wave');
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const grp = document.getElementById('visGroup').value;
+  const mux = document.getElementById('visMux').value;
+  const clksPerRow = Math.max(24, parseInt(document.getElementById('visClks').value, 10) || 64);
+  const look = Math.min(clksPerRow - 4, Math.max(4, parseInt(document.getElementById('visLook').value, 10) || 16));
+  const totalClks = clksPerRow * 2;
+  const leftPad = 95;
+  const pxPerClk = (W - leftPad - 16) / totalClks;
+
+  const tracks = [
+    { name: 'CLK (b13)', color: '#4aa3ff', fn: (r, c) => grp === 'A' ? 0 : 2 },
+    { name: 'OE/GCLK',   color: '#3fb950', fn: (r, c) => grp === 'C' ? (c < 4 ? 1 : 0) : (c < Math.floor(clksPerRow * 0.65) ? 2 : 0) },
+    { name: 'A (CLK/A0)',color: '#d29922', fn: (r, c) => {
+        const adv = clksPerRow - look;
+        if (mux === 'BIN') return ((c >= adv ? (r + 1) & 1 : r & 1));
+        const off = c - adv, a0 = Math.floor(look / 2) - 1;
+        return (off >= a0 && off < a0 + 2) ? 1 : 0;
+      }
+    },
+    { name: 'B (EN/A1)', color: '#bc8cff', fn: (r, c) => {
+        const adv = clksPerRow - look;
+        if (mux === 'BIN') return ((c >= adv ? ((r + 1) >> 1) & 1 : (r >> 1) & 1));
+        const off = c - adv, a0 = Math.floor(look / 2) - 1;
+        const b0 = mux === 'SR2' ? Math.max(0, a0 - 2) : a0;
+        return (off >= b0 && off < a0 + 2) ? 1 : 0;
+      }
+    },
+    { name: 'C (DAT/A2)',color: '#f85149', fn: (r, c) => {
+        const adv = clksPerRow - look;
+        if (mux === 'BIN') return ((c >= adv ? ((r + 1) >> 2) & 1 : (r >> 2) & 1));
+        const off = c - adv, a0 = Math.floor(look / 2) - 1;
+        return (r === 0 && off >= 0 && off < a0 + 4) ? 1 : 0; // Row 31 -> 0 wrap injects walking 1
+      }
+    }
+  ];
+
+  // Row boundary marker
+  ctx.strokeStyle = '#283444';
+  ctx.setLineDash([4, 4]);
+  const midX = leftPad + clksPerRow * pxPerClk;
+  ctx.beginPath(); ctx.moveTo(midX, 10); ctx.lineTo(midX, H - 10); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#8b9bb0'; ctx.font = '11px monospace';
+  ctx.fillText('Row 31 (wrap -> 0)', leftPad + 6, 16);
+  ctx.fillText('Row 0', midX + 6, 16);
+
+  const trackH = 44;
+  tracks.forEach((tr, idx) => {
+    const yBase = 48 + idx * trackH;
+    const yHi = yBase - 22;
+    ctx.fillStyle = '#c9d1d9'; ctx.font = '12px monospace';
+    ctx.fillText(tr.name, 10, yBase - 6);
+    ctx.strokeStyle = tr.color; ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    for (let i = 0; i < totalClks; i++) {
+      const r = i < clksPerRow ? 0 : 1; // 0 represents row 31 wrapping to 0
+      const c = i % clksPerRow;
+      const x0 = leftPad + i * pxPerClk;
+      const xMid = x0 + pxPerClk * 0.5;
+      const x1 = x0 + pxPerClk;
+      const v = tr.fn(r, c);
+      if (v === 2) { // Square wave pulse inside this clock
+        if (i === 0) ctx.moveTo(x0, yBase);
+        ctx.lineTo(x0, yBase); ctx.lineTo(xMid, yBase); ctx.lineTo(xMid, yHi); ctx.lineTo(x1, yHi); ctx.lineTo(x1, yBase);
+      } else {
+        const y = v ? yHi : yBase;
+        if (i === 0) ctx.moveTo(x0, y);
+        else ctx.lineTo(x0, y);
+        ctx.lineTo(x1, y);
+      }
+    }
+    ctx.stroke();
+  });
+}
+
+['visGroup', 'visMux', 'visClks', 'visLook'].forEach(id =>
+  document.getElementById(id).addEventListener('input', drawWave));
+drawWave();
+</script>
+</body>
+</html>
