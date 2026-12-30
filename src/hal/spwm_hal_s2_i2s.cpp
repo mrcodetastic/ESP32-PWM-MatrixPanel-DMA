@@ -5,6 +5,10 @@
 // extras/esp32s2_i2s_24bit_dma_platformio_v2, upgraded to 16-bit descriptor
 // splicing for all 14-pin HUB75E S-PWM chips (Groups A, B, and C).
 
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+#include "sdkconfig.h"
+#endif
+
 #if defined(CONFIG_IDF_TARGET_ESP32S2)
 
 #include "spwm_hal.h"

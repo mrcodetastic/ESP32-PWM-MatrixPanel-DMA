@@ -9,6 +9,10 @@
 //     with esp_cache_msync() and spliced atomically at the end of a scan pass via
 //     gdma_link_concat() / uncached descriptor links.
 
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+#include "sdkconfig.h"
+#endif
+
 #if defined(CONFIG_IDF_TARGET_ESP32P4)
 
 #include "spwm_hal.h"

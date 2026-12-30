@@ -79,7 +79,9 @@ class SpwmEncoder {
   // Buffer sizing helpers (in 16-bit DMA words, including alignment margin)
   size_t estimateScanRingWords() const;
   size_t estimateConfigProgramWords() const;
+  size_t estimateSingleConfigPassWords() const;
   size_t estimateUploadProgramWords(bool include_frame_header) const;
+  uint32_t uploadSliceTotalClocks() const;
 
   // Effective timing parameters after config overrides
   uint16_t clksPerRow() const { return clks_per_row_; }
@@ -102,8 +104,11 @@ class SpwmEncoder {
   //    Lives in internal SRAM and loops forever with 0% CPU.
   bool encodeScanRing(StreamWriter &out) const;
 
-  // 2. Build a full boot/refresh configuration sequence (all registers in profile).
+  // 2. Build a full boot/refresh configuration sequence (all registers in profile),
+  //    or stream one init pass at a time on SRAM-constrained targets (Classic ESP32).
   bool encodeFullConfig(StreamWriter &out) const;
+  uint8_t configPassCount() const;
+  bool encodeConfigPass(StreamWriter &out, uint8_t pass_index) const;
 
   // 3. Build a single frame upload program from an RGB888 framebuffer (3 bytes/pixel,
   //    row-major, totalWidth() x totalHeight()).
@@ -120,8 +125,8 @@ class SpwmEncoder {
                                bool include_rotating_reg_header = true);
 
   // 5. Render a single chunk of a frame (for Internal-SRAM Bounce-Ring HAL).
-  //    Fills `word_count` 16-bit bus words starting at clock index `start_clk`
-  //    within the current upload frame.
+  //    Fills `clk_count * wordsPerClock()` 16-bit bus words starting at clock index
+  //    `start_clk` within the current upload frame (0 .. uploadSliceTotalClocks()).
   void encodeUploadSliceRgb565(uint16_t *dst,
                                size_t start_clk,
                                size_t clk_count,

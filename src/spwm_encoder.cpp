@@ -237,6 +237,37 @@ size_t SpwmEncoder::estimateConfigProgramWords() const {
   return blocks * bits_per_block * stretch + 256u;
 }
 
+size_t SpwmEncoder::estimateSingleConfigPassWords() const {
+  if (!spec_.rotating_reg_per_frame) {
+    return estimateConfigProgramWords();
+  }
+  const uint16_t chips = cfg_.chipsPerLane();
+  const uint16_t bits_per_block = static_cast<uint16_t>(chips * spec_.word_bits + 16u);
+  const size_t blocks = 8u;
+  const size_t stretch = (cfg_.clock_mode == ClockMode::EMBEDDED_BIT13)
+                             ? static_cast<size_t>(spec_.config_clk_stretch) * 2u
+                             : 1u;
+  return blocks * bits_per_block * stretch + 256u;
+}
+
+uint32_t SpwmEncoder::uploadSliceTotalClocks() const {
+  const uint16_t chips = cfg_.chipsPerLane();
+  const uint16_t n_rows = (cfg_.scan_lines > 0) ? cfg_.scan_lines : 32;
+  const uint32_t clks_per_ch =
+      static_cast<uint32_t>(chips) * spec_.word_bits + spec_.post_data_latch_spacer;
+  const uint32_t total_data_clks =
+      static_cast<uint32_t>(n_rows) * spec_.channels_per_chip * clks_per_ch;
+  const uint32_t pass_clks = clocksPerScanPass();
+  if (spec_.pause_gclk_for_vsync) {
+    return total_data_clks + 8u + spec_.vsync_lat_clks + 8u;
+  }
+  if (spec_.seamless_scan_during_upload && pass_clks > 0) {
+    const uint32_t min_clks = total_data_clks + 1u + spec_.vsync_lat_clks;
+    return ((min_clks + pass_clks - 1u) / pass_clks) * pass_clks;
+  }
+  return total_data_clks + 1u + spec_.vsync_lat_clks + 4u;
+}
+
 size_t SpwmEncoder::estimateUploadProgramWords(bool include_frame_header) const {
   const uint16_t chips = cfg_.chipsPerLane();
   const uint32_t clks_per_channel = static_cast<uint32_t>(chips) * spec_.word_bits + spec_.post_data_latch_spacer;
@@ -245,7 +276,7 @@ size_t SpwmEncoder::estimateUploadProgramWords(bool include_frame_header) const 
   const uint32_t pass_clks = clocksPerScanPass();
   const uint32_t padded_clks =
       spec_.seamless_scan_during_upload && pass_clks > 0
-          ? ((upload_clks + pass_clks - 1u) / pass_clks) * pass_clks
+          ? ((upload_clks + 1u + spec_.vsync_lat_clks + pass_clks - 1u) / pass_clks) * pass_clks
           : (upload_clks + 64u);
   const size_t header_clks =
       include_frame_header
@@ -414,6 +445,21 @@ bool SpwmEncoder::encodeFullConfig(StreamWriter &out) const {
   return !out.overflow;
 }
 
+uint8_t SpwmEncoder::configPassCount() const {
+  if (spec_.rotating_reg_per_frame &&
+      profile_.word_count > 0 &&
+      profile_.word_count <= MAX_CONFIG_REGS) {
+    return profile_.word_count;
+  }
+  return 1u;
+}
+
+bool SpwmEncoder::encodeConfigPass(StreamWriter &out, uint8_t pass_index) const {
+  emitInitSequence(out, false, pass_index);
+  out.padToAlignment(2u, applyPolarities(0));
+  return !out.overflow;
+}
+
 bool SpwmEncoder::mapChainToVirtual(uint16_t chain_col,
                                     uint16_t scan_row,
                                     uint8_t half,
@@ -422,8 +468,18 @@ bool SpwmEncoder::mapChainToVirtual(uint16_t chain_col,
   const uint16_t phys_panel_w = static_cast<uint16_t>(cfg_.panel_width + cfg_.sparse_col_count);
   if (phys_panel_w == 0) return false;
 
-  const uint16_t panel_idx = static_cast<uint16_t>(chain_col / phys_panel_w);
-  const uint16_t local_phys_col = static_cast<uint16_t>(chain_col % phys_panel_w);
+  const uint16_t total_panels = static_cast<uint16_t>(cfg_.panels_x * cfg_.panels_y);
+  if (total_panels == 0) return false;
+
+  uint16_t panel_idx = 0;
+  uint16_t local_phys_col = chain_col;
+  if (total_panels == 1u) {
+    if (chain_col >= phys_panel_w) return false;
+  } else {
+    panel_idx = static_cast<uint16_t>(chain_col / phys_panel_w);
+    if (panel_idx >= total_panels) return false;
+    local_phys_col = static_cast<uint16_t>(chain_col % phys_panel_w);
+  }
   if (isSparseColumn(local_phys_col)) {
     return false;
   }
@@ -436,17 +492,18 @@ bool SpwmEncoder::mapChainToVirtual(uint16_t chain_col,
   const uint16_t local_x = static_cast<uint16_t>(local_phys_col - skipped);
   if (local_x >= cfg_.panel_width) return false;
 
-  const uint16_t total_panels = static_cast<uint16_t>(cfg_.panels_x * cfg_.panels_y);
-  if (panel_idx >= total_panels) return false;
-
-  // First bits shifted travel to the farthest panel in the chain
-  const uint16_t far_idx = static_cast<uint16_t>(total_panels - 1u - panel_idx);
-  const uint16_t py = static_cast<uint16_t>(far_idx / cfg_.panels_x);
-  uint16_t px = static_cast<uint16_t>(far_idx % cfg_.panels_x);
+  uint16_t px = 0;
+  uint16_t py = 0;
   bool flip_panel = false;
-  if (cfg_.serpentine && (py & 1u)) {
-    px = static_cast<uint16_t>(cfg_.panels_x - 1u - px);
-    flip_panel = true;
+  if (total_panels > 1u) {
+    // First bits shifted travel to the farthest panel in the chain
+    const uint16_t far_idx = static_cast<uint16_t>(total_panels - 1u - panel_idx);
+    py = static_cast<uint16_t>(far_idx / cfg_.panels_x);
+    px = static_cast<uint16_t>(far_idx % cfg_.panels_x);
+    if (cfg_.serpentine && (py & 1u)) {
+      px = static_cast<uint16_t>(cfg_.panels_x - 1u - px);
+      flip_panel = true;
+    }
   }
 
   uint16_t local_y = static_cast<uint16_t>(scan_row + (half ? cfg_.scan_lines : 0u));
@@ -632,31 +689,60 @@ void SpwmEncoder::encodeUploadSliceRgb565(uint16_t *dst,
 
   const uint16_t chips = cfg_.chipsPerLane();
   const uint16_t n_rows = (cfg_.scan_lines > 0) ? cfg_.scan_lines : 32;
-  const uint32_t clks_per_ch =
-      static_cast<uint32_t>(chips) * spec_.word_bits + spec_.post_data_latch_spacer;
+  const uint32_t chips_bits = static_cast<uint32_t>(chips) * spec_.word_bits;
+  const uint32_t clks_per_ch = chips_bits + spec_.post_data_latch_spacer;
   const uint32_t clks_per_row_data = static_cast<uint32_t>(spec_.channels_per_chip) * clks_per_ch;
   const uint32_t total_data_clks = static_cast<uint32_t>(n_rows) * clks_per_row_data;
   const uint32_t pass_clks = clocksPerScanPass();
+  const bool seamless = spec_.seamless_scan_during_upload && (pass_clks > 0) && (clks_per_row_ > 0);
   const uint16_t w = cfg_.totalWidth();
 
   StreamWriter sw;
   sw.reset(dst, clk_count * wordsPerClock());
 
-  for (size_t i = 0; i < clk_count; ++i) {
-    const size_t clk = start_clk + i;
-    uint16_t word = 0;
+  // Compute initial data and scan cursors once per slice instead of dividing on every bit
+  uint16_t row = 0;
+  uint8_t ch = 0;
+  uint32_t rem_ch = 0;
+  if (start_clk < total_data_clks && clks_per_row_data > 0 && clks_per_ch > 0) {
+    row = static_cast<uint16_t>(start_clk / clks_per_row_data);
+    const uint32_t rem_row = static_cast<uint32_t>(start_clk % clks_per_row_data);
+    ch = static_cast<uint8_t>(rem_row / clks_per_ch);
+    rem_ch = rem_row % clks_per_ch;
+  }
 
-    if (clk < total_data_clks) {
-      const uint16_t row = static_cast<uint16_t>(clk / clks_per_row_data);
-      const uint32_t rem_row = static_cast<uint32_t>(clk % clks_per_row_data);
-      const uint8_t ch = static_cast<uint8_t>(rem_row / clks_per_ch);
-      const uint32_t rem_ch = rem_row % clks_per_ch;
+  uint16_t s_row = 0;
+  uint16_t s_clk = 0;
+  if (seamless) {
+    const uint32_t pass_pos = static_cast<uint32_t>(start_clk % pass_clks);
+    s_row = static_cast<uint16_t>(pass_pos / clks_per_row_);
+    s_clk = static_cast<uint16_t>(pass_pos % clks_per_row_);
+  }
 
-      if (rem_ch < static_cast<uint32_t>(chips) * spec_.word_bits) {
-        const uint16_t chip = static_cast<uint16_t>(rem_ch / spec_.word_bits);
-        const int bit = static_cast<int>(spec_.word_bits - 1u - (rem_ch % spec_.word_bits));
+  auto advanceScan = [&]() {
+    if (++s_clk >= clks_per_row_) {
+      s_clk = 0;
+      if (++s_row >= n_rows) s_row = 0;
+    }
+  };
+
+  size_t emitted = 0;
+  while (emitted < clk_count) {
+    const size_t clk = start_clk + emitted;
+
+    if (clk < total_data_clks && clks_per_ch > 0) {
+      if (rem_ch < chips_bits && spec_.word_bits > 0) {
+        const uint16_t chip = (spec_.word_bits == 16u)
+                                  ? static_cast<uint16_t>(rem_ch >> 4)
+                                  : static_cast<uint16_t>(rem_ch / spec_.word_bits);
+        const uint32_t bit_in_chip = (spec_.word_bits == 16u)
+                                         ? (rem_ch & 15u)
+                                         : (rem_ch % spec_.word_bits);
+        const uint32_t bits_left_in_chip = spec_.word_bits - bit_in_chip;
+        size_t run = clk_count - emitted;
+        if (run > bits_left_in_chip) run = bits_left_in_chip;
+
         const uint16_t chain_col = static_cast<uint16_t>(chip * spec_.channels_per_chip + ch);
-
         uint8_t r1 = 0, g1 = 0, b1 = 0, r2 = 0, g2 = 0, b2 = 0;
         int16_t vx = 0, vy = 0;
         if (mapChainToVirtual(chain_col, row, 0, vx, vy)) {
@@ -669,29 +755,115 @@ void SpwmEncoder::encodeUploadSliceRgb565(uint16_t *dst,
         reorderRgb(cfg_.rgb_order, r1, g1, b1, tr1, tg1, tb1);
         reorderRgb(cfg_.rgb_order, r2, g2, b2, tr2, tg2, tb2);
 
-        const uint16_t bmask = static_cast<uint16_t>(1u << bit);
-        if (gray_lut_[tr1] & bmask) word |= BIT_R1;
-        if (gray_lut_[tg1] & bmask) word |= BIT_G1;
-        if (gray_lut_[tb1] & bmask) word |= BIT_B1;
-        if (gray_lut_[tr2] & bmask) word |= BIT_R2;
-        if (gray_lut_[tg2] & bmask) word |= BIT_G2;
-        if (gray_lut_[tb2] & bmask) word |= BIT_B2;
+        const bool is_last_chip = (chip == static_cast<uint16_t>(chips - 1u));
+        if (spec_.word_bits == 16u) {
+          uint16_t lanes[16] = {};
+          lanes[0] = gray_lut_[tr1];
+          lanes[1] = gray_lut_[tg1];
+          lanes[2] = gray_lut_[tb1];
+          lanes[3] = gray_lut_[tr2];
+          lanes[4] = gray_lut_[tg2];
+          lanes[5] = gray_lut_[tb2];
+          transpose16x16(lanes);
 
-        if (chip == static_cast<uint16_t>(chips - 1u) && bit < spec_.data_latch_clks) {
-          word |= BIT_LAT;
+          int bit = static_cast<int>(15u - bit_in_chip);
+          for (size_t k = 0; k < run; ++k, --bit) {
+            uint16_t word = lanes[bit] & MASK_RGB;
+            if (is_last_chip && bit < spec_.data_latch_clks) {
+              word |= BIT_LAT;
+            }
+            if (seamless) {
+              word |= computeControlBits(s_row, s_clk);
+              advanceScan();
+            }
+            emitClock(sw, word, 1);
+          }
+        } else {
+          const uint16_t g0 = gray_lut_[tr1];
+          const uint16_t g1v = gray_lut_[tg1];
+          const uint16_t g2v = gray_lut_[tb1];
+          const uint16_t g3 = gray_lut_[tr2];
+          const uint16_t g4 = gray_lut_[tg2];
+          const uint16_t g5 = gray_lut_[tb2];
+          int bit = static_cast<int>(spec_.word_bits - 1u - bit_in_chip);
+          for (size_t k = 0; k < run; ++k, --bit) {
+            uint16_t word = 0;
+            const uint16_t bmask = static_cast<uint16_t>(1u << bit);
+            if (g0 & bmask) word |= BIT_R1;
+            if (g1v & bmask) word |= BIT_G1;
+            if (g2v & bmask) word |= BIT_B1;
+            if (g3 & bmask) word |= BIT_R2;
+            if (g4 & bmask) word |= BIT_G2;
+            if (g5 & bmask) word |= BIT_B2;
+            if (is_last_chip && bit < spec_.data_latch_clks) {
+              word |= BIT_LAT;
+            }
+            if (seamless) {
+              word |= computeControlBits(s_row, s_clk);
+              advanceScan();
+            }
+            emitClock(sw, word, 1);
+          }
         }
+
+        rem_ch += static_cast<uint32_t>(run);
+        if (rem_ch >= clks_per_ch) {
+          rem_ch = 0;
+          if (++ch >= spec_.channels_per_chip) {
+            ch = 0;
+            ++row;
+          }
+        }
+        emitted += run;
+      } else {
+        // Post-channel-latch settle spacer clocks (e.g. SM16380 = 1 clock)
+        const uint32_t sp_left = clks_per_ch - rem_ch;
+        size_t run = clk_count - emitted;
+        if (run > sp_left) run = sp_left;
+        for (size_t k = 0; k < run; ++k) {
+          uint16_t word = 0;
+          if (seamless) {
+            word |= computeControlBits(s_row, s_clk);
+            advanceScan();
+          }
+          emitClock(sw, word, 1);
+        }
+        rem_ch += static_cast<uint32_t>(run);
+        if (rem_ch >= clks_per_ch) {
+          rem_ch = 0;
+          if (++ch >= spec_.channels_per_chip) {
+            ch = 0;
+            ++row;
+          }
+        }
+        emitted += run;
       }
-    } else if (clk < total_data_clks + spec_.vsync_lat_clks) {
-      word |= BIT_LAT;
+      continue;
     }
 
-    if (spec_.seamless_scan_during_upload && pass_clks > 0) {
-      const uint32_t pass_pos = static_cast<uint32_t>(clk % pass_clks);
-      word |= computeControlBits(static_cast<uint16_t>(pass_pos / clks_per_row_),
-                                 static_cast<uint16_t>(pass_pos % clks_per_row_));
+    // VSYNC + trailing scan-pass alignment padding (matches encodeFrameUploadImpl):
+    //   - Group A (pause_gclk_for_vsync): 8 GCLK=0 clocks, vsync_lat_clks LAT=1, 8 GCLK=0 clocks.
+    //   - Seamless Group B/C: 1 LAT=0 separator clock (so the final channel's data latch
+    //     never merges with VSYNC), then vsync_lat_clks LAT=1, then blank scan clocks.
+    const size_t post_idx = clk - total_data_clks;
+    uint16_t word = 0;
+    if (spec_.pause_gclk_for_vsync) {
+      if (post_idx >= 8u && post_idx < 8u + spec_.vsync_lat_clks) {
+        word = BIT_LAT;
+      }
+    } else if (seamless) {
+      word = computeControlBits(s_row, s_clk);
+      advanceScan();
+      if (post_idx >= 1u && post_idx < 1u + spec_.vsync_lat_clks) {
+        word |= BIT_LAT;
+      }
+    } else {
+      if (post_idx >= 1u && post_idx < 1u + spec_.vsync_lat_clks) {
+        word = BIT_LAT;
+      }
     }
-
     emitClock(sw, word, 1);
+    ++emitted;
   }
 }
 
