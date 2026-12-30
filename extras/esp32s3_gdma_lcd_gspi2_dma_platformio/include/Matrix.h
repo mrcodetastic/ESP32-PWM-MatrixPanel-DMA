@@ -15,7 +15,6 @@
 #include "app_constants.hpp"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbi_dma_interface.h"
 #include "sdkconfig.h"
@@ -35,57 +34,27 @@ static const char *TAG = "Matrix.h";
 // Use this globally
 using RGB = Rgb8;
 
-namespace matrix_detail {
-constexpr std::array<uint8_t, PANEL_PHY_RES_Y> makeYToScanRowTable() {
-  std::array<uint8_t, PANEL_PHY_RES_Y> table = {};
-  for (size_t y = 0; y < PANEL_PHY_RES_Y; ++y) {
-    table[y] = static_cast<uint8_t>(y % PANEL_SCAN_LINES);
-  }
-  return table;
-}
-
-inline constexpr std::array<uint8_t, PANEL_PHY_RES_Y> kYToScanRow =
-    makeYToScanRowTable();
-}  // namespace matrix_detail
-
 /*
-  Matrix is the "user facing" layer: a software RGB framebuffer, drawing
-  primitives, 2D dirty-quartet tracking, and an asynchronous Core 0 presenter.
+  Matrix is the "user facing" layer: a software RGB framebuffer plus drawing
+  primitives. It owns no DMA state at all.
 
   The panel output plumbing is split in two, matching the two hardware buses:
 
     - MbiDmaInterface (include/mbi_dma_interface.h)
-                                    : LCD_CAM parallel bus + GDMA, dual MBI5153
-                                      greyscale DMA frame buffers and command
+                                    : LCD_CAM parallel bus + GDMA, the MBI5153
+                                      greyscale DMA frame and its command
                                       sequences (soft reset / pre-active /
                                       config registers / pre-baked Vsync).
     - GPSPI2  (spi_dma_seg_tx_loop.c): GCLK and address line generation.
 
-  Drawing writes to framebuffer[][] and marks only changed 4-pixel quartets
-  dirty. update() skips work entirely if nothing changed, converts only dirty
-  quartets into the back DMA buffer on Core 1, then swaps buffers and lets
-  Core 0 stream the DMA frame + GPSPI2 stop/Vsync/restart in parallel with the
-  next frame's software render.
+  Drawing writes only to framebuffer[][]. update() converts the buffer into the
+  DMA frame via the 32-bit SWAR 14-bit renderer, shifts it out, stops GPSPI2,
+  emits Vsync, and restarts GPSPI2.
 */
 class Matrix {
  public:
   Matrix() = default;
-
-  ~Matrix() {
-    if (_async_present_enabled && _presenter_task != nullptr) {
-      xSemaphoreTake(_present_done_sem, portMAX_DELAY);
-      _shutdown_presenter = true;
-      __sync_synchronize();
-      xTaskNotifyGive(_presenter_task);
-      xSemaphoreTake(_present_done_sem, portMAX_DELAY);
-      _presenter_task = nullptr;
-      _async_present_enabled = false;
-    }
-    if (_present_done_sem != nullptr) {
-      vSemaphoreDelete(_present_done_sem);
-      _present_done_sem = nullptr;
-    }
-  }
+  ~Matrix() = default;
 
   /***************************************** PANEL INIT  *****************************************/
 
@@ -115,38 +84,7 @@ class Matrix {
     // Send the MBI configuration sequence to the panel.
     mbi_dma_interface.configurePanel();
     mbi_dma_interface.resetFrameBuffer();
-
-    // Clear software framebuffer and dirty masks so software and DMA state match.
     memset(framebuffer, 0, sizeof(framebuffer));
-    _staging_dirty.clear();
-    _dirty_for_buf[0].clear();
-    _dirty_for_buf[1].clear();
-    _has_pending_changes = false;
-
-    // Spin up the Core 0 background presenter when dual DMA buffers are available.
-    if (mbi_dma_interface.bufferCount() >= 2 && _present_done_sem == nullptr) {
-      _present_done_sem = xSemaphoreCreateBinary();
-      if (_present_done_sem != nullptr) {
-        xSemaphoreGive(_present_done_sem);  // Ready to accept first frame swap
-        _shutdown_presenter = false;
-        const BaseType_t task_ok = xTaskCreatePinnedToCore(
-            &Matrix::presenterTaskEntry,
-            "mbi_present",
-            4096,
-            this,
-            2,
-            &_presenter_task,
-            0 /* Core 0 */);
-        if (task_ok == pdPASS) {
-          _async_present_enabled = true;
-          ESP_LOGI(TAG, "Async Core 0 DMA presenter enabled (double-buffered)");
-        } else {
-          vSemaphoreDelete(_present_done_sem);
-          _present_done_sem = nullptr;
-          ESP_LOGW(TAG, "Could not create Core 0 presenter task; falling back to sync update()");
-        }
-      }
-    }
 
     _ready = true;
     return ESP_OK;
@@ -160,69 +98,68 @@ class Matrix {
       return;
     }
 
-    foldStagingDirty();
-
-    // Fast 0-us exit: GPSPI2 is already refreshing the panel's internal PWM SRAM,
-    // so if zero pixels changed since the last update(), avoid unnecessary DMA
-    // traffic and avoid interrupting GCLK for Vsync.
-    if (!_has_pending_changes) {
-      return;
-    }
-
 #if defined(UPDATE_PROFILE)
     const int64_t update_start_us = esp_timer_get_time();
 #endif
-
-    // Convert only dirty 4-pixel quartets into the CPU-owned back DMA buffer.
-    // In async double-buffered mode, Core 1 performs this conversion concurrently
-    // while Core 0 may still be finishing the previous frame's DMA/Vsync!
     flushFramebuffer();
-    _has_pending_changes = false;
-
 #if defined(UPDATE_PROFILE)
     const int64_t flush_done_us = esp_timer_get_time();
 #endif
+    mbi_dma_interface.sendFrame();
+#if defined(UPDATE_PROFILE)
+    const int64_t frame_done_us = esp_timer_get_time();
+#endif
 
-    if (_async_present_enabled) {
-      // Wait for Core 0 to finish transmitting the previous front buffer (if still busy).
-      xSemaphoreTake(_present_done_sem, portMAX_DELAY);
+    const esp_err_t stop_err = spi_transfer_loop_stop();
 #if defined(UPDATE_PROFILE)
-      const int64_t sync_wait_done_us = esp_timer_get_time();
-      const PresentProfileStats prev_hw = _last_present_stats;
+    const int64_t stop_done_us = esp_timer_get_time();
 #endif
-      _tx_buf_idx = mbi_dma_interface.swapBuffers();
-      __sync_synchronize();
-      xTaskNotifyGive(_presenter_task);
-
-#if defined(UPDATE_PROFILE)
-      const int64_t handoff_done_us = esp_timer_get_time();
-      ESP_LOGW(TAG,
-               "update() async timing: dirty flush=%lld us, Core0 sync wait=%lld us, total Core1=%lld us "
-               "(prev Core0 HW: DMA=%lld us, GPSPI2 stop=%lld us, VSYNC=%lld us, GPSPI2 start=%lld us)",
-               (long long)(flush_done_us - update_start_us),
-               (long long)(sync_wait_done_us - flush_done_us),
-               (long long)(handoff_done_us - update_start_us),
-               (long long)prev_hw.frame_dma_us,
-               (long long)prev_hw.spi_stop_us,
-               (long long)prev_hw.vsync_us,
-               (long long)prev_hw.spi_start_us);
-#endif
-    } else {
-      presentFrameSync(mbi_dma_interface.backBufferIndex());
-#if defined(UPDATE_PROFILE)
-      const int64_t update_done_us = esp_timer_get_time();
-      ESP_LOGW(TAG,
-               "update() sync timing: framebuffer flush=%lld us, greyscale DMA frame=%lld us, "
-               "GPSPI2 stop=%lld us, VSYNC=%lld us, GPSPI2 start=%lld us, recovery=%lld us, total=%lld us",
-               (long long)(flush_done_us - update_start_us),
-               (long long)_last_present_stats.frame_dma_us,
-               (long long)_last_present_stats.spi_stop_us,
-               (long long)_last_present_stats.vsync_us,
-               (long long)_last_present_stats.spi_start_us,
-               (long long)_last_present_stats.recovery_us,
-               (long long)(update_done_us - update_start_us));
-#endif
+    if (stop_err != ESP_OK) {
+      ESP_LOGE(TAG, "GPSPI2 stop failed: %s (%d)", esp_err_to_name(stop_err), (int)stop_err);
     }
+    mbi_dma_interface.sendVsync();
+#if defined(UPDATE_PROFILE)
+    const int64_t vsync_done_us = esp_timer_get_time();
+#endif
+    esp_err_t start_err = spi_transfer_loop_start();
+#if defined(UPDATE_PROFILE)
+    const int64_t initial_start_done_us = esp_timer_get_time();
+    int64_t restart_done_us = initial_start_done_us;
+    int64_t recovery_start_us = initial_start_done_us;
+#endif
+    if (start_err != ESP_OK) {
+      ESP_LOGE(TAG, "GPSPI2 start failed: %s (%d)", esp_err_to_name(start_err), (int)start_err);
+#if defined(UPDATE_PROFILE)
+      recovery_start_us = esp_timer_get_time();
+#endif
+      (void)spi_transfer_loop_stop();
+      start_err = spi_transfer_loop_start();
+#if defined(UPDATE_PROFILE)
+      restart_done_us = esp_timer_get_time();
+#endif
+      if (start_err != ESP_OK) {
+        ESP_LOGE(TAG, "GPSPI2 recovery start failed: %s (%d)",
+                 esp_err_to_name(start_err), (int)start_err);
+      }
+    }
+#if defined(UPDATE_PROFILE)
+    const int64_t update_done_us = esp_timer_get_time();
+    ESP_LOGW(TAG,
+             "update() timing: framebuffer flush=%lld us, greyscale DMA frame=%lld us, "
+             "GPSPI2 stop=%lld us, VSYNC=%lld us, GPSPI2 start=%lld us, recovery=%lld us, total=%lld us",
+             (long long)(flush_done_us - update_start_us),
+             (long long)(frame_done_us - flush_done_us),
+             (long long)(stop_done_us - frame_done_us),
+             (long long)(vsync_done_us - stop_done_us),
+             (long long)(initial_start_done_us - vsync_done_us),
+             (long long)(restart_done_us - recovery_start_us),
+             (long long)(update_done_us - update_start_us));
+
+    const double effective_fps = (update_done_us > update_start_us)
+                                     ? 1000000.0 / (double)(update_done_us - update_start_us)
+                                     : 0.0;
+    ESP_LOGW(TAG, "Max possible frame rate: %.2f frames/sec", effective_fps);
+#endif
   }
 
   /***************************************** DRAWING STUFF  *****************************************/
@@ -246,23 +183,16 @@ class Matrix {
   // and 0 <= y < PANEL_PHY_RES_Y.
   inline void __attribute__((always_inline))
   setPixelUnchecked(uint8_t x, uint8_t y, RGB colour) {
-    const uint8_t target_x = x + 2U;
-    RGB &dst = framebuffer[y][target_x];
-    if (dst == colour) {
-      return;
-    }
-    dst = colour;
-    _staging_dirty.markQuartet(matrix_detail::kYToScanRow[y], target_x);
+    framebuffer[y][x + 2U] = colour;
   }
 
-  // Internal function to set software framebuffer value and mark its 4-pixel DMA quartet dirty.
   inline void __attribute__((always_inline))
   setPixel(int16_t x, int16_t y, RGB colour) {
     if (static_cast<uint16_t>(x) >= PANEL_PHY_RES_X ||
         static_cast<uint16_t>(y) >= PANEL_PHY_RES_Y) {
       return;
     }
-    setPixelUnchecked(static_cast<uint8_t>(x), static_cast<uint8_t>(y), colour);
+    framebuffer[y][static_cast<uint8_t>(x) + 2U] = colour;
   }
 
   inline void drawPixel(int16_t x, int16_t y, RGB color) {
@@ -287,26 +217,16 @@ class Matrix {
 
 #else
 
+  inline void setPixelUnchecked(uint8_t x, uint8_t y, RGB color) {
+    framebuffer[y][x] = color;
+  }
+
   inline void setPixel(int16_t x, int16_t y, RGB color) {
     if (static_cast<uint16_t>(x) >= PANEL_PHY_RES_X ||
         static_cast<uint16_t>(y) >= PANEL_PHY_RES_Y) {
       return;
     }
-    RGB &dst = framebuffer[y][x];
-    if (dst == color) {
-      return;
-    }
-    dst = color;
-    _staging_dirty.markQuartet(matrix_detail::kYToScanRow[y], static_cast<uint8_t>(x) + 2U);
-  }
-
-  inline void setPixelUnchecked(uint8_t x, uint8_t y, RGB color) {
-    RGB &dst = framebuffer[y][x];
-    if (dst == color) {
-      return;
-    }
-    dst = color;
-    _staging_dirty.markQuartet(matrix_detail::kYToScanRow[y], x + 2U);
+    framebuffer[y][x] = color;
   }
 
   inline void drawPixel(int16_t x, int16_t y, RGB color) {
@@ -346,25 +266,13 @@ class Matrix {
     }
 
 #ifdef OPTIMIZE_FOR_SPEED
-    RGB * __restrict row_ptr = framebuffer[y];
-    uint64_t dirty_lo = 0;
-    uint32_t dirty_hi = 0;
-    const uint8_t start_mx = static_cast<uint8_t>(x) + 2U;
-    const uint8_t end_mx = start_mx + static_cast<uint8_t>(w);
-    for (uint8_t mx = start_mx; mx < end_mx; ++mx) {
-      if (row_ptr[mx] != color) {
-        row_ptr[mx] = color;
-        if (mx < 64) {
-          dirty_lo |= (1ULL << mx);
-        } else {
-          dirty_hi |= (1U << (mx - 64));
-        }
-      }
+    RGB * __restrict dst = &framebuffer[y][static_cast<uint8_t>(x) + 2U];
+    for (int16_t i = 0; i < w; ++i) {
+      dst[i] = color;
     }
-    _staging_dirty.markRowSpan(matrix_detail::kYToScanRow[y], dirty_lo, dirty_hi);
 #else
-    for (int16_t i = 0; i < w; i++) {
-      setPixelUnchecked(static_cast<uint8_t>(x + i), static_cast<uint8_t>(y), color);
+    for (int16_t i = 0; i < w; ++i) {
+      framebuffer[y][x + i] = color;
     }
 #endif
   }
@@ -380,7 +288,7 @@ class Matrix {
     if (y + h > PANEL_PHY_RES_Y) {
       h = PANEL_PHY_RES_Y - y;
     }
-    for (int16_t i = 0; i < h; i++) {
+    for (int16_t i = 0; i < h; ++i) {
       setPixelUnchecked(static_cast<uint8_t>(x), static_cast<uint8_t>(y + i), color);
     }
   }
@@ -505,156 +413,26 @@ class Matrix {
     }
   }
 
-  // Push only dirty 4-pixel quartets from the local software framebuffer into
-  // the current back greyscale DMA buffer.
-  void flushFramebuffer() {
-    if (!_ready) {
-      return;
-    }
-    foldStagingDirty();
-    const uint8_t back_idx = mbi_dma_interface.backBufferIndex();
-
+  // Push the whole local framebuffer to the panel's greyscale DMA buffer.
+  // This only writes into DMA memory owned by MbiDmaInterface; nothing is
+  // transmitted until update() calls sendFrame().
 #ifdef OPTIMIZE_FOR_SPEED
-    mbi_dma_interface.renderDirtyToDMA_14bit(
-        framebuffer, back_idx, _dirty_for_buf[back_idx]);
+  void flushFramebuffer() {
+    mbi_dma_interface.renderLinearBufferToDMA_14bit(framebuffer);
+  }
 #else
-    MbiDirtyMask &mask = _dirty_for_buf[back_idx];
-    uint32_t rows = mask.scan_rows;
-    mask.scan_rows = 0;
-    while (rows != 0) {
-      const int sr = __builtin_ctz(rows);
-      rows &= (rows - 1U);
-      uint64_t lo = mask.lo[sr];
-      uint32_t hi = mask.hi[sr];
-      mask.lo[sr] = 0;
-      mask.hi[sr] = 0;
-
-      auto flushQuartetFallback = [&](int mx) {
-        const int px = mx - 2;
-        if (px < 0 || px >= PANEL_PHY_RES_X) return;
-        for (int y = sr; y < PANEL_PHY_RES_Y; y += PANEL_SCAN_LINES) {
-          const RGB &p = framebuffer[y][px];
-          mbi_dma_interface.setPixel(static_cast<uint8_t>(px),
-                                     static_cast<uint8_t>(y),
-                                     p.r, p.g, p.b);
-        }
-      };
-
-      while (lo != 0) {
-        const int mx = __builtin_ctzll(lo);
-        lo &= (lo - 1ULL);
-        flushQuartetFallback(mx);
-      }
-      while (hi != 0) {
-        const int mx = 64 + __builtin_ctz(hi);
-        hi &= (hi - 1U);
-        flushQuartetFallback(mx);
+  void flushFramebuffer() {
+    for (int16_t y = 0; y < PANEL_PHY_RES_Y; y++) {
+      for (int16_t x = 0; x < PANEL_PHY_RES_X; x++) {
+        const RGB &p = framebuffer[y][x];
+        mbi_dma_interface.setPixel(x, y, p.r, p.g, p.b);
       }
     }
-#endif
   }
+#endif
 
  protected:
-  struct PresentProfileStats {
-    int64_t frame_dma_us = 0;
-    int64_t spi_stop_us = 0;
-    int64_t vsync_us = 0;
-    int64_t spi_start_us = 0;
-    int64_t recovery_us = 0;
-  };
-
-  inline void foldStagingDirty() {
-    if (_staging_dirty.scan_rows != 0) {
-      _dirty_for_buf[0].mergeFrom(_staging_dirty);
-      if (mbi_dma_interface.bufferCount() > 1) {
-        _dirty_for_buf[1].mergeFrom(_staging_dirty);
-      }
-      _staging_dirty.clear();
-      _has_pending_changes = true;
-    }
-  }
-
-  void presentFrameSync(uint8_t buf_idx) {
-#if defined(UPDATE_PROFILE)
-    const int64_t t0 = esp_timer_get_time();
-#endif
-    mbi_dma_interface.sendFrameBuffer(buf_idx);
-#if defined(UPDATE_PROFILE)
-    const int64_t t1 = esp_timer_get_time();
-#endif
-    const esp_err_t stop_err = spi_transfer_loop_stop();
-#if defined(UPDATE_PROFILE)
-    const int64_t t2 = esp_timer_get_time();
-#endif
-    if (stop_err != ESP_OK) {
-      ESP_LOGE(TAG, "GPSPI2 stop failed: %s (%d)", esp_err_to_name(stop_err), (int)stop_err);
-    }
-    mbi_dma_interface.sendVsync();
-#if defined(UPDATE_PROFILE)
-    const int64_t t3 = esp_timer_get_time();
-#endif
-    esp_err_t start_err = spi_transfer_loop_start();
-#if defined(UPDATE_PROFILE)
-    const int64_t t4 = esp_timer_get_time();
-    int64_t rec_start = t4;
-    int64_t rec_end = t4;
-#endif
-    if (start_err != ESP_OK) {
-      ESP_LOGE(TAG, "GPSPI2 start failed: %s (%d)", esp_err_to_name(start_err), (int)start_err);
-#if defined(UPDATE_PROFILE)
-      rec_start = esp_timer_get_time();
-#endif
-      (void)spi_transfer_loop_stop();
-      start_err = spi_transfer_loop_start();
-#if defined(UPDATE_PROFILE)
-      rec_end = esp_timer_get_time();
-#endif
-      if (start_err != ESP_OK) {
-        ESP_LOGE(TAG, "GPSPI2 recovery start failed: %s (%d)",
-                 esp_err_to_name(start_err), (int)start_err);
-      }
-    }
-#if defined(UPDATE_PROFILE)
-    _last_present_stats.frame_dma_us = t1 - t0;
-    _last_present_stats.spi_stop_us = t2 - t1;
-    _last_present_stats.vsync_us = t3 - t2;
-    _last_present_stats.spi_start_us = t4 - t3;
-    _last_present_stats.recovery_us = rec_end - rec_start;
-#endif
-  }
-
-  static void presenterTaskEntry(void *arg) {
-    static_cast<Matrix *>(arg)->presenterTaskLoop();
-  }
-
-  void presenterTaskLoop() {
-    for (;;) {
-      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-      if (_shutdown_presenter) {
-        xSemaphoreGive(_present_done_sem);
-        vTaskDelete(nullptr);
-        return;
-      }
-      presentFrameSync(_tx_buf_idx);
-      xSemaphoreGive(_present_done_sem);
-    }
-  }
-
   bool _ready = false;
-  bool _has_pending_changes = false;
-  bool _async_present_enabled = false;
-  volatile bool _shutdown_presenter = false;
-  volatile uint8_t _tx_buf_idx = 0;
-
-  TaskHandle_t _presenter_task = nullptr;
-  SemaphoreHandle_t _present_done_sem = nullptr;
-  PresentProfileStats _last_present_stats = {};
-
-  // Dirty-quartet masks: _staging_dirty records draws in the active frame and
-  // folds into per-DMA-buffer owed masks (_dirty_for_buf[0..1]) so double
-  // buffering stays consistent across arbitrary partial-update sequences.
-  MbiDirtyMask _staging_dirty;
-  MbiDirtyMask _dirty_for_buf[2];
 
 #ifdef OPTIMIZE_FOR_SPEED
   RGB framebuffer[PANEL_PHY_RES_Y][PANEL_PHY_RES_X + 2] = {};  // Two leading offset pixels retained for MBI layout.
