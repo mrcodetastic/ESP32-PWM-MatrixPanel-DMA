@@ -12,6 +12,10 @@
 //     spliced into the active scan ring's tail descriptor so handoff occurs
 //     tear-free and phase-locked at the exact end of a scan pass.
 
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+#include "sdkconfig.h"
+#endif
+
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
 
 #include "spwm_hal.h"

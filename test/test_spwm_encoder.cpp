@@ -232,6 +232,113 @@ static void testMatrixPanelAndRegisterFinderEndToEnd() {
   panel.end();
 }
 
+static void testBounceSliceBitExactFm6373_43Scan() {
+  for (ClockMode clk_mode : {ClockMode::HARDWARE_PCLK, ClockMode::EMBEDDED_BIT13}) {
+    PanelConfig cfg;
+    cfg.chip = ChipType::FM6373;
+    cfg.row_mux = RowMuxType::SHIFTREG_ABC_TYPE1;
+    cfg.clock_mode = clk_mode;
+    cfg.panel_width = 172;
+    cfg.panel_height = 86;
+    cfg.scan_lines = 43;
+    cfg.sparse_col_count = 4;
+    cfg.sparse_cols[0] = 20;
+    cfg.sparse_cols[1] = 52;
+    cfg.sparse_cols[2] = 100;
+    cfg.sparse_cols[3] = 148;
+
+    SpwmEncoder enc;
+    const ChipSpec &spec = getChipSpec(cfg.chip);
+    const RegisterProfile *prof = findBuiltInProfile(cfg.chip, cfg.scan_lines);
+    assert(prof != nullptr);
+    enc.configure(cfg, spec, *prof);
+
+    const size_t px_count = static_cast<size_t>(cfg.totalWidth()) * cfg.totalHeight();
+    std::vector<uint16_t> fb565(px_count, 0);
+    for (size_t i = 0; i < px_count; ++i) {
+      fb565[i] = SpwmMatrixPanel::color565(static_cast<uint8_t>((i * 37u) & 0xFFu),
+                                           static_cast<uint8_t>((i * 73u) & 0xFFu),
+                                           static_cast<uint8_t>((i * 151u) & 0xFFu));
+    }
+
+    // Reference full-frame upload (without rotating header)
+    std::vector<uint16_t> ref(enc.estimateUploadProgramWords(false), 0);
+    StreamWriter sw;
+    sw.reset(ref.data(), ref.size());
+    assert(enc.encodeFrameUploadRgb565(sw, fb565.data(), false));
+
+    const uint32_t total_clks = enc.uploadSliceTotalClocks();
+    const uint8_t wpc = enc.wordsPerClock();
+    const size_t expected_words = static_cast<size_t>(total_clks) * wpc;
+    assert(sw.count >= expected_words);
+
+    // 1. Slice with Classic ESP32 2016-sample (4032-byte <= 4092-byte lldesc_t limit) slot size,
+    //    which splits mid-chip across 11 * 16 = 176-clock channel boundaries.
+    // 2. Also slice with an odd prime clock chunk (137 clks) to stress mid-bit resumption.
+    for (size_t chunk_clks : {static_cast<size_t>(2016u / wpc), static_cast<size_t>(137u)}) {
+      std::vector<uint16_t> stitched(expected_words, 0);
+      size_t cursor = 0;
+      while (cursor < total_clks) {
+        const size_t n = (total_clks - cursor > chunk_clks) ? chunk_clks : (total_clks - cursor);
+        enc.encodeUploadSliceRgb565(stitched.data() + cursor * wpc, cursor, n, fb565.data());
+        cursor += n;
+      }
+
+      // Bit-for-bit match against full-frame encoder across data, 1-CLK LAT=0 separator, and VSYNC
+      assert(memcmp(stitched.data(), ref.data(), expected_words * sizeof(uint16_t)) == 0);
+
+      // 43 scan rows * 16 channels = 688 channel data latches + 1 separated 3-CLK VSYNC = 689 LAT edges
+      assert(countRisingEdges(stitched, BIT_LAT) == 43u * 16u + 1u);
+    }
+  }
+}
+
+static void testSinglePassConfigStreamingLowSram() {
+  PanelConfig cfg;
+  cfg.chip = ChipType::FM6373;
+  cfg.row_mux = RowMuxType::SHIFTREG_ABC_TYPE1;
+  cfg.clock_mode = ClockMode::EMBEDDED_BIT13;
+  cfg.panel_width = 172;
+  cfg.panel_height = 86;
+  cfg.scan_lines = 43;
+  cfg.sparse_col_count = 4;
+  cfg.sparse_cols[0] = 20;
+  cfg.sparse_cols[1] = 52;
+  cfg.sparse_cols[2] = 100;
+  cfg.sparse_cols[3] = 148;
+
+  SpwmEncoder enc;
+  const ChipSpec &spec = getChipSpec(cfg.chip);
+  const RegisterProfile *prof = findBuiltInProfile(cfg.chip, cfg.scan_lines);
+  assert(prof != nullptr);
+  enc.configure(cfg, spec, *prof);
+
+  // Single config pass scratch buffer must easily fit in Classic ESP32 internal SRAM (< 16 KB)
+  const size_t single_cap = enc.estimateSingleConfigPassWords();
+  assert(single_cap * sizeof(uint16_t) < 16384u);
+  assert(enc.configPassCount() == prof->word_count);
+
+  std::vector<uint16_t> full_cfg(enc.estimateConfigProgramWords(), 0);
+  StreamWriter sw_full;
+  sw_full.reset(full_cfg.data(), full_cfg.size());
+  assert(enc.encodeFullConfig(sw_full));
+  full_cfg.resize(sw_full.count);
+
+  std::vector<uint16_t> streamed_cfg;
+  std::vector<uint16_t> scratch(single_cap, 0);
+  for (uint8_t p = 0; p < enc.configPassCount(); ++p) {
+    StreamWriter sw_pass;
+    sw_pass.reset(scratch.data(), scratch.size());
+    assert(enc.encodeConfigPass(sw_pass, p));
+    streamed_cfg.insert(streamed_cfg.end(), scratch.begin(), scratch.begin() + sw_pass.count);
+  }
+
+  // Streamed per-register config passes must emit identical CLK and LAT pulse counts to full config
+  assert(countRisingEdges(streamed_cfg, BIT_CLK) == countRisingEdges(full_cfg, BIT_CLK));
+  assert(countRisingEdges(streamed_cfg, BIT_LAT) == countRisingEdges(full_cfg, BIT_LAT));
+  assert(memcmp(streamed_cfg.data(), full_cfg.data(), streamed_cfg.size() * sizeof(uint16_t)) == 0);
+}
+
 int main() {
   printf("Running ESP32-PWM-MatrixPanel-DMA native test suite...\n");
   RUN_TEST(testGroupA_Mbi5153ScanAndConfig);
@@ -240,6 +347,8 @@ int main() {
   RUN_TEST(testGroupC_Sm16380AndBounceSlice);
   RUN_TEST(testSparseColumnsAndChaining);
   RUN_TEST(testMatrixPanelAndRegisterFinderEndToEnd);
+  RUN_TEST(testBounceSliceBitExactFm6373_43Scan);
+  RUN_TEST(testSinglePassConfigStreamingLowSram);
   printf("All %d tests passed!\n", g_tests_passed);
   return 0;
 }
