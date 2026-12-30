@@ -44,7 +44,7 @@ static IRAM_ATTR bool dma_tx_eof_callback(gdma_channel_handle_t chan, gdma_event
   return false;
 }
 
-bool Bus_Parallel16::on_dma_tx_done() {
+bool IRAM_ATTR Bus_Parallel16::on_dma_tx_done() {
   BaseType_t high_task_wakeup = pdFALSE;
   if (_transfer_sem) {
     xSemaphoreGiveFromISR(_transfer_sem, &high_task_wakeup);
