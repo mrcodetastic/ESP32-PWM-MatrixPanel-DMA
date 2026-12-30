@@ -21,9 +21,11 @@
 #include <atomic>
 
 #include <driver/gpio.h>
+#include <esp_attr.h>
 #include <esp_cache.h>
 #include <esp_err.h>
 #include <esp_heap_caps.h>
+#include <esp_idf_version.h>
 #include <esp_log.h>
 #include <esp_private/esp_clk_tree_common.h>
 #include <esp_private/gdma.h>
@@ -137,19 +139,36 @@ class HalP4Parlio final : public ISpwmHal {
 
   bool rebuildScanRing(SpwmEncoder &encoder) override {
     StreamWriter sw;
-    for (int i = 0; i < 2; ++i) {
-      sw.reset(scan_[i].buf, scan_[i].cap_words);
-      if (!encoder.encodeScanRing(sw)) return false;
-      if (!mountChain(scan_[i], sw.count, true, true)) return false;
+    if (!running_) {
+      for (int i = 0; i < 2; ++i) {
+        sw.reset(scan_[i].buf, scan_[i].cap_words);
+        if (!encoder.encodeScanRing(sw)) return false;
+        if (!mountChain(scan_[i], sw.count, true, true)) return false;
+      }
+      return true;
     }
-    if (running_) {
-      const int next_scan = 1 - active_scan_;
-      gdma_link_concat(scan_[active_scan_].link, scan_[active_scan_].end_idx,
-                       scan_[next_scan].link, 0);
-      waitScanHandoff(next_scan, 100);
-      active_scan_ = next_scan;
+
+    // Rebuild inactive scan ring first, splice & hand off to it, then rebuild the old ring
+    const int next_scan = 1 - active_scan_;
+    sw.reset(scan_[next_scan].buf, scan_[next_scan].cap_words);
+    if (!encoder.encodeScanRing(sw)) return false;
+    if (!mountChain(scan_[next_scan], sw.count, true, true)) return false;
+
+    armHandoffWait();
+    gdma_link_concat(scan_[active_scan_].link, scan_[active_scan_].end_idx,
+                     scan_[next_scan].link, 0);
+    const bool handed_off = waitScanHandoff(next_scan, 100);
+    waiting_handoff_.store(false, std::memory_order_release);
+    if (!handed_off) {
+      stats_.dma_restarts++;
+      startChain(scan_[next_scan]);
     }
-    return true;
+    const int prev_scan = active_scan_;
+    active_scan_ = next_scan;
+
+    sw.reset(scan_[prev_scan].buf, scan_[prev_scan].cap_words);
+    if (!encoder.encodeScanRing(sw)) return false;
+    return mountChain(scan_[prev_scan], sw.count, true, true);
   }
 
   bool submitConfigProgram(SpwmEncoder &encoder) override {
@@ -203,13 +222,13 @@ class HalP4Parlio final : public ISpwmHal {
 
   bool waitIdle(uint32_t timeout_ms) override {
     if (!running_) return true;
-    return waitScanHandoff(active_scan_, timeout_ms);
+    return waitFreshScanPass(active_scan_, timeout_ms);
   }
 
   void pauseForFlash() override {
     if (!running_) return;
     flash_paused_ = true;
-    waitScanHandoff(active_scan_, 100);
+    waitFreshScanPass(active_scan_, 100);
   }
 
   void resumeFromFlash() override { flash_paused_ = false; }
@@ -219,9 +238,11 @@ class HalP4Parlio final : public ISpwmHal {
 
  private:
   bool allocChain(P4Chain &c, size_t words, bool psram) {
-    c.cap_words = words;
     c.in_psram = psram;
-    const size_t bytes = (words + 64u) * sizeof(uint16_t);
+    const size_t raw_bytes = (words + 64u) * sizeof(uint16_t);
+    const size_t bytes = (raw_bytes + (kAlignBytes - 1u)) & ~(kAlignBytes - 1u);
+    c.cap_words = bytes / sizeof(uint16_t);
+
     const uint32_t caps = psram ? (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
                                 : (MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     c.buf = static_cast<uint16_t *>(heap_caps_aligned_alloc(kAlignBytes, bytes, caps));
@@ -232,7 +253,7 @@ class HalP4Parlio final : public ISpwmHal {
     gdma_link_list_config_t lcfg = {
         .num_items = c.max_items,
         .item_alignment = 8,
-        .flags = {.check_owner = true},
+        .flags = {.check_owner = false},
     };
     if (gdma_new_link_list(&lcfg, &c.link) != ESP_OK) {
       heap_caps_free(c.buf);
@@ -259,7 +280,9 @@ class HalP4Parlio final : public ISpwmHal {
     c.len_words = words;
     const size_t total_bytes = words * sizeof(uint16_t);
     if (total_bytes > 0) {
-      esp_cache_msync(c.buf, total_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+      const size_t aligned_bytes = (total_bytes + (kAlignBytes - 1u)) & ~(kAlignBytes - 1u);
+      esp_cache_msync(c.buf, aligned_bytes,
+                      ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
     }
 
     const uint32_t items = static_cast<uint32_t>((total_bytes + kNodeBytes - 1u) / kNodeBytes);
@@ -329,15 +352,14 @@ class HalP4Parlio final : public ISpwmHal {
       parlio_ll_tx_set_clock_source(parlio_hal_.regs, PARLIO_CLK_SRC_PLL_F160M);
       hal_utils_clk_div_t clk_div = {.integer = div_int, .denominator = 0, .numerator = 0};
       parlio_ll_tx_set_clock_div(parlio_hal_.regs, &clk_div);
-      parlio_ll_tx_enable_clock(parlio_hal_.regs, true);
+      parlio_ll_tx_enable_clock(parlio_hal_.regs, false);
     }
 
     parlio_ll_tx_reset_clock(parlio_hal_.regs);
     parlio_ll_tx_reset_fifo(parlio_hal_.regs);
     parlio_ll_tx_set_bus_width(parlio_hal_.regs, 16);
-    parlio_ll_tx_set_sample_clock_edge(
-        parlio_hal_.regs,
-        cfg_.invert_clk ? PARLIO_SAMPLE_EDGE_NEG : PARLIO_SAMPLE_EDGE_POS);
+    // Keep PARLIO sample edge POS and handle invert_clk once in the GPIO matrix
+    parlio_ll_tx_set_sample_clock_edge(parlio_hal_.regs, PARLIO_SAMPLE_EDGE_POS);
     parlio_ll_tx_set_bit_pack_order(parlio_hal_.regs, PARLIO_BIT_PACK_ORDER_LSB);
     parlio_ll_tx_set_idle_data_value(parlio_hal_.regs, 0);
 
@@ -370,11 +392,26 @@ class HalP4Parlio final : public ISpwmHal {
     }
 
     gdma_channel_alloc_config_t chan_cfg = {};
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)
+    chan_cfg.flags.isr_cache_safe = 1;
+#endif
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    if (gdma_new_axi_channel(&chan_cfg, &dma_chan_, nullptr) != ESP_OK) return false;
+#else
     chan_cfg.direction = GDMA_CHANNEL_DIRECTION_TX;
     if (gdma_new_axi_channel(&chan_cfg, &dma_chan_) != ESP_OK) return false;
+#endif
     if (gdma_connect(dma_chan_, GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_PARLIO, 0)) != ESP_OK) {
       return false;
     }
+
+    gdma_strategy_config_t strat = {};
+    strat.owner_check = false;
+    strat.auto_update_desc = false;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)
+    strat.eof_till_data_popped = true;
+#endif
+    gdma_apply_strategy(dma_chan_, &strat);
 
     gdma_transfer_config_t tcfg = {
         .max_data_burst_size = 64,
@@ -389,15 +426,22 @@ class HalP4Parlio final : public ISpwmHal {
 
   bool startChain(P4Chain &c) {
     haltHardware();
-    parlio_ll_tx_set_trans_bit_len(parlio_hal_.regs, 0xFFFFF); // Continuous streaming
+    // ESP-IDF parlio_tx loop_transmission sequence for 16-bit bus width:
+    // Use DATA_LEN EOF condition with an odd bit length (0x01) so +16 increments never match
+    parlio_ll_tx_set_eof_condition(parlio_hal_.regs, PARLIO_LL_TX_EOF_COND_DATA_LEN);
+    parlio_ll_tx_set_trans_bit_len(parlio_hal_.regs, 0x01);
     if (gdma_start(dma_chan_, gdma_link_get_head_addr(c.link)) != ESP_OK) return false;
-    esp_rom_delay_us(2);
+    for (uint32_t w = 0; !parlio_ll_tx_is_ready(parlio_hal_.regs) && w < 1000u; ++w) {
+      esp_rom_delay_us(1);
+    }
     parlio_ll_tx_start(parlio_hal_.regs, true);
+    PERIPH_RCC_ATOMIC() { parlio_ll_tx_enable_clock(parlio_hal_.regs, true); }
     return true;
   }
 
   void haltHardware() {
     if (periph_inited_) {
+      PERIPH_RCC_ATOMIC() { parlio_ll_tx_enable_clock(parlio_hal_.regs, false); }
       parlio_ll_tx_start(parlio_hal_.regs, false);
       parlio_ll_tx_reset_fifo(parlio_hal_.regs);
     }
@@ -407,15 +451,21 @@ class HalP4Parlio final : public ISpwmHal {
     }
   }
 
+  void armHandoffWait() {
+    observed_scan_.store(-1, std::memory_order_release);
+    waiting_handoff_.store(true, std::memory_order_release);
+    if (eof_sem_) {
+      while (xSemaphoreTake(eof_sem_, 0) == pdTRUE) {}
+    }
+  }
+
   bool spliceAndWait(P4Chain &prog, uint32_t timeout_ms) {
     const int target_scan = 1 - active_scan_;
     gdma_link_concat(scan_[target_scan].link, scan_[target_scan].end_idx,
                      scan_[target_scan].link, 0);
     gdma_link_concat(prog.link, prog.end_idx, scan_[target_scan].link, 0);
 
-    observed_scan_.store(-1, std::memory_order_release);
-    waiting_handoff_.store(true, std::memory_order_release);
-    xSemaphoreTake(eof_sem_, 0);
+    armHandoffWait();
 
     gdma_link_concat(scan_[active_scan_].link, scan_[active_scan_].end_idx, prog.link, 0);
 
@@ -440,6 +490,13 @@ class HalP4Parlio final : public ISpwmHal {
       xSemaphoreTake(eof_sem_, ticks);
     }
     return true;
+  }
+
+  bool waitFreshScanPass(int target_scan, uint32_t timeout_ms) {
+    armHandoffWait();
+    const bool ok = waitScanHandoff(target_scan, timeout_ms);
+    waiting_handoff_.store(false, std::memory_order_release);
+    return ok;
   }
 
   PanelConfig            cfg_{};
