@@ -54,40 +54,22 @@ The driver uses two independent ESP32-S3 peripherals and DMA rings:
 
 ---
 
-## 4. Partial Updates: 2D Dirty-Quartet Tracking (`MbiDirtyMask`)
+## 4. Optional Future Extensions (Not Needed for > 50 FPS)
 
-### Hardware Protocol Constraint
-The MBI5153 has no random-access SRAM row/channel address command: its internal SRAM write cursor resets on `Vsync` and advances sequentially on each `LE` latch across `scan_row 0..19 × ch 15..0`, swapping internal display banks on `Vsync`. Consequently:
-- **When 0 pixels changed**: `Matrix::update()` exits in **0 µs** without flushing, starting GDMA, or stopping `GPSPI2` (since `GPSPI2` refreshes the panel's existing SRAM autonomously).
-- **When $\ge 1$ pixel changed**: Only dirty blocks in `_frame_buffer` are re-transposed by the CPU, and GDMA shifts the updated buffer in the background.
+With the `main.cpp` FPU/fixed-point fixes, 32-bit SWAR 14-bit transpose, and pre-baked Vsync buffer, a simple single-buffered synchronous `update()` already reaches **~165–180 FPS** (~0.4 ms render + ~1.1–1.5 ms SWAR flush + ~4.1 ms HW transfer/Vsync). The following were intentionally left out to keep the codebase minimal and save ~51.3 KB of internal DMA SRAM, but are documented here if a future workload needs them:
 
-### Why 2D Dirty Quartets Beat 1D Dirty Rows or 1D Dirty Columns
-In `_frame_buffer`, each **32-byte (16-word) block** at `(scan_row, mx)` encodes a **4-pixel vertical quartet**:
-$$(px,\, \text{scan\_row}),\quad (px,\, \text{scan\_row}+20),\quad (px,\, \text{scan\_row}+40),\quad (px,\, \text{scan\_row}+60)$$
-
-| Granularity | Cost for 1 changed pixel | Cost for 1 vertical line (`78` px) | Cost for 1 horizontal line (`78` px) | RAM Overhead |
-|---|---|---|---|---:|
-| 1D Dirty Scan-Row (`20` bits) | `78` quartets (`5.0%`) | `1,560` quartets (`100%`) | `78` quartets (`5.0%`) | 4 B |
-| 1D Dirty Column (`80` bits) | `20` quartets (`1.28%`) | `20` quartets (`1.28%`) | `1,560` quartets (`100%`) | 12 B |
-| **2D Dirty Quartet (`MbiDirtyMask`)** | **`1` quartet (`0.064%`)** | **`20` quartets (`1.28%`)** | **`78` quartets (`5.0%`)** | **324 B** |
-
-Key implementation details in `include/Matrix.h` and `include/mbi_dma_interface.h`:
-- **Unchanged-pixel filtering**: `setPixel()` / `drawFastHLine()` compare `if (dst == colour) return;` before writing, so redrawing static background pixels does not mark quartets dirty.
-- **Zero-division coordinate mapping**: A compile-time `constexpr` lookup table `kYToScanRow[78]` (`y % 20`) and `DRAM_ATTR s_col_dma_offset[80]` (`(mx % 16) * 80 + (mx / 16) * 16`) eliminate all `/` and `%` operations from pixel writes and DMA flushes.
-- **Fast bit-scanning**: `renderDirtyToDMA_14bit()` jumps directly to dirty scan rows and columns in 1–2 cycles using `__builtin_ctz()` and `__builtin_ctzll()`.
-- **Double-buffer consistency**: `_staging_dirty` folds into per-buffer owed masks (`_dirty_for_buf[0]` and `_dirty_for_buf[1]`) so both ping-pong DMA buffers remain exact across arbitrary partial updates and skipped no-op frames.
+1. **2D Dirty-Quartet Bitmask (`MbiDirtyMask`, 324 B)**:
+   - Because each 32-byte (16-word) DMA block at `(scan_row, mx)` encodes 4 vertical pixels (`y`, `y+20`, `y+40`, `y+60`), tracking dirty `(scan_row, mx)` quartets beats both 1D dirty scan-row (a vertical line dirties 100% of scan rows) and 1D dirty column (a horizontal line dirties 100% of columns).
+   - Useful mainly for sparse UI/text updates or skipping Vsync completely on static frames.
+2. **Core 0 Async Double-Buffering (+51.3 KB internal DMA SRAM)**:
+   - Pinning `sendFrame() -> spi_transfer_loop_stop() -> sendVsync() -> spi_transfer_loop_start()` to Core 0 with a second 51.3 KB greyscale DMA buffer overlaps hardware transfer time with Core 1 rendering, raising the ceiling from ~175 FPS to **~200–245 FPS**.
 
 ---
 
-## 5. Hardware Transfer & Dual-Core Overlap
+## 5. Hardware Transfer Notes
 
 1. **Pre-Baked Static Vsync Buffer (`_vsync_buffer`)**:
    - Previously, `sendVsync()` zeroed a 1,200-byte scratch buffer, rebuilt the 2-clock `BIT_LAT` pulse, scanned 200 words, and executed `ESP_LOGI` on every frame (adding ~7–13 ms/frame whenever `CORE_DEBUG_LEVEL >= 3`).
    - `_vsync_buffer` is now built once in `MbiDmaInterface::begin()` and transmitted directly via `_bus.send_stuff_once()`, eliminating per-frame `memset`, scanning, and serial stalls.
-2. **Core 0 Asynchronous Double-Buffered Presenter**:
-   - `MbiDmaInterface::begin()` allocates two 32-byte-aligned greyscale DMA buffers (`2 × 51.3 KB` in internal DMA SRAM, gracefully falling back to single-buffer sync mode if heap is constrained).
-   - `Matrix::start()` pins a lightweight presenter task (`mbi_present`) to **Core 0**.
-   - On `Matrix::update()`, **Core 1** converts dirty quartets into the back buffer *concurrently* while **Core 0** finishes `sendFrameBuffer() -> spi_transfer_loop_stop() -> sendVsync() -> spi_transfer_loop_start()` on the front buffer, then swaps pointers and returns immediately to `loop()`.
-3. **Keeping `LCD_CAM` PCLK Untouched (`8 MHz`) for Wiring Signal Integrity**:
-   - Although the MBI5153 datasheet theoretically permits higher `DCLK` relative to $f_{\text{GCLK}} = 3.33\text{ MHz}$, `LCD_PCLK_TARGET_HZ` in `src/lcd_gdma_parallel16.cpp` is deliberately kept untouched at **`8,000,000 Hz`** (`8 MHz`) because physical wiring / ribbon capacitance is sensitive to higher parallel clock rates.
-   - Because Core 0 streams the ~3.2 ms DMA transfer asynchronously from the front buffer while Core 1 renders into the back buffer, keeping `8 MHz` preserves clean signal integrity without blocking Core 1's software render loop.
+2. **Keeping `LCD_CAM` PCLK Untouched (`8 MHz`) for Wiring Signal Integrity**:
+   - `LCD_PCLK_TARGET_HZ` in `src/lcd_gdma_parallel16.cpp` is deliberately kept untouched at **`8,000,000 Hz`** (`8 MHz`) because physical wiring / ribbon capacitance is sensitive to higher parallel clock rates.

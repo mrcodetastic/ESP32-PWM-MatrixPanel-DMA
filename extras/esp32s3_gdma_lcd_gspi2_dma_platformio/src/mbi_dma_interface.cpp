@@ -8,9 +8,6 @@
  * Includes:
  *   - 32-bit register-SWAR 16x16 bit-matrix transpose producing true 14-bit CIE
  *     greyscale bitstreams in 7 aligned 32-bit stores per 4-pixel quartet,
- *   - 2D dirty-quartet bitmask rendering so partial screen updates only touch
- *     changed 32-byte DMA blocks,
- *   - Dual greyscale DMA buffers for concurrent Core 0 DMA/Vsync presentation,
  *   - Pre-baked static Vsync DMA buffer (zero per-frame memset or serial logging).
  ******************************************************************************************/
 
@@ -70,15 +67,14 @@ static void initColOffsetTable() {
 // ---------------------------------------------------------------------------
 // 32-bit Register-SWAR 16x16 Bit-Matrix Transpose (14-bit MBI output)
 //
-// Each P[m] holds two 16-bit lane words: low16 = A[2*m], high16 = A[2*m + 1].
+// Each register holds two 16-bit lane words: low16 = A[2*m], high16 = A[2*m + 1].
 // On entry:
 //   A[15..4] = 12 GPIO lanes (G1, B1, R1, G2, B2, R2, G3, B3, R3, G4, B4, R4)
-//   A[3..0]  = 0 (unused LCD pins / BIT_LAT lane) -> P[0] = P[1] = 0.
+//   A[3..0]  = 0 (unused LCD pins / BIT_LAT lane) -> p0_reg = p1_reg = 0.
 // On exit:
-//   P[0..6] hold the 14 transposed parallel DMA samples (bits 15..2 of the
-//   16-bit MBI word = bit13..bit0 of the 14-bit PWM intensity).
-//   Samples 14 and 15 (P[7]) are never written, leaving trailing 0s intact and
-//   preserving the pre-installed BIT_LAT bit at ic == 4, sample == 15!
+//   Samples 0..13 (7x aligned uint32_t) carry bit13..bit0 of the 14-bit PWM word.
+//   Samples 14 and 15 are never written, leaving trailing 0s intact and
+//   preserving the pre-installed BIT_LAT bit at ic == 4, sample == 15.
 // ---------------------------------------------------------------------------
 static inline __attribute__((always_inline, optimize("O3")))
 void transposeAndStoreQuartet14Bit(const Rgb8 * __restrict row0,
@@ -162,7 +158,6 @@ void transposeAndStoreQuartet14Bit(const Rgb8 * __restrict row0,
 
   t = (p6_reg ^ (p7_reg >> 2)) & 0x33333333u;
   p6_reg ^= t;
-  // Note: p7_reg is unused past Stage 3 because samples 14..15 carry 0 RGB bits.
 
   // Stage 4: Swap individual bits within each 32-bit pair (low16 <-> high16)
   // and write 14 samples (7x aligned uint32_t) directly to the DMA buffer.
@@ -194,14 +189,10 @@ void transposeAndStoreQuartet14Bit(const Rgb8 * __restrict row0,
 
 MbiDmaInterface::~MbiDmaInterface() {
   // Bus_Parallel16's own destructor releases the LCD_CAM/GDMA resources.
-  for (int i = 0; i < 2; ++i) {
-    if (_frame_buffers[i] != nullptr) {
-      heap_caps_free(_frame_buffers[i]);
-      _frame_buffers[i] = nullptr;
-    }
+  if (_frame_buffer) {
+    heap_caps_free(_frame_buffer);
+    _frame_buffer = nullptr;
   }
-  _frame_buffer = nullptr;
-
   if (_cmd_buffer) {
     heap_caps_free(_cmd_buffer);
     _cmd_buffer = nullptr;
@@ -219,31 +210,16 @@ esp_err_t MbiDmaInterface::begin() {
   // Align allocation to 32 bytes to match GDMA 32-byte burst alignment.
   _frame_words = (PANEL_SCAN_LINES * PANEL_MBI_RES_X * MBI_BITS_PER_CHANNEL);
   _frame_bytes = sizeof(ESP32_GREY_DMA_STORAGE_TYPE) * _frame_words + 128;
-  ESP_LOGD(TAG, "Allocating greyscale DMA memory buffers (%lu bytes each).",
+  ESP_LOGD(TAG, "Allocating greyscale DMA memory buffer. Size required: %lu bytes.",
            (unsigned long)_frame_bytes);
 
-  _frame_buffers[0] = static_cast<ESP32_GREY_DMA_STORAGE_TYPE *>(
+  _frame_buffer = static_cast<ESP32_GREY_DMA_STORAGE_TYPE *>(
       heap_caps_aligned_alloc(32, _frame_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
-  if (_frame_buffers[0] == nullptr) {
-    ESP_LOGE(TAG, "Could not allocate primary greyscale DMA buffer");
+  if (_frame_buffer == nullptr) {
+    ESP_LOGE(TAG, "Could not allocate greyscale DMA buffer");
     return ESP_ERR_NO_MEM;
   }
 
-  // Attempt to allocate a second DMA buffer in internal SRAM for lock-free
-  // double-buffered Core 0 DMA overlap; fall back cleanly to 1 buffer if tight.
-  _frame_buffers[1] = static_cast<ESP32_GREY_DMA_STORAGE_TYPE *>(
-      heap_caps_aligned_alloc(32, _frame_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
-  if (_frame_buffers[1] != nullptr) {
-    _buffer_count = 2;
-    ESP_LOGI(TAG, "Allocated dual greyscale DMA buffers (2 x %u bytes)",
-             (unsigned)_frame_bytes);
-  } else {
-    _buffer_count = 1;
-    ESP_LOGW(TAG, "Insufficient internal DMA SRAM for second buffer; using single-buffer mode");
-  }
-
-  _back_buf_idx = 0;
-  _frame_buffer = _frame_buffers[0];
   resetFrameBuffer();
 
   // Dedicated scratch buffer for startup configuration commands.
@@ -305,15 +281,6 @@ esp_err_t MbiDmaInterface::begin() {
   return ESP_OK;
 }
 
-uint8_t MbiDmaInterface::swapBuffers() {
-  const uint8_t ready_to_tx = _back_buf_idx;
-  if (_buffer_count > 1) {
-    _back_buf_idx ^= 1U;
-    _frame_buffer = _frame_buffers[_back_buf_idx];
-  }
-  return ready_to_tx;
-}
-
 // ---------------------------------------------------------------------------
 // Command plumbing
 // ---------------------------------------------------------------------------
@@ -352,7 +319,6 @@ void MbiDmaInterface::clearCommandBuffer() {
   }
 }
 
-/* Pre-activation command - sent before sending configuration register data */
 esp_err_t MbiDmaInterface::preActive() {
   if (!_ready) return ESP_ERR_INVALID_STATE;
   clearCommandBuffer();
@@ -362,9 +328,6 @@ esp_err_t MbiDmaInterface::preActive() {
   return sendCommand("preActive", MBI_PRE_ACTIVE_LAT_CLOCKS);
 }
 
-/* Vertical Sync - updates frame data on outputs, used in conjunction with vertical scan.
-   Uses the pre-baked _vsync_buffer so zero memset, buffer scanning, or serial
-   logging occurs in the per-frame hot-path. */
 esp_err_t MbiDmaInterface::sendVsync() {
   if (!_ready || _vsync_buffer == nullptr) {
     return ESP_ERR_INVALID_STATE;
@@ -455,31 +418,15 @@ esp_err_t MbiDmaInterface::configurePanel() {
 // ---------------------------------------------------------------------------
 
 void IRAM_ATTR __attribute__((optimize("O3")))
-MbiDmaInterface::renderDirtyToDMA_14bit(
-    const Rgb8 (* __restrict pixel_buffer)[PANEL_PHY_RES_X + 2],
-    uint8_t buf_idx,
-    MbiDirtyMask &dirty_mask) {
-  if (!_ready || pixel_buffer == nullptr || buf_idx >= _buffer_count) {
+MbiDmaInterface::renderLinearBufferToDMA_14bit(
+    const Rgb8 (* __restrict pixel_buffer)[PANEL_PHY_RES_X + 2]) {
+  if (!_ready || pixel_buffer == nullptr) {
     return;
   }
 
-  uint32_t rows_mask = dirty_mask.scan_rows;
-  if (rows_mask == 0) {
-    return;
-  }
-  dirty_mask.scan_rows = 0;
+  ESP32_GREY_DMA_STORAGE_TYPE * __restrict target_buf = _frame_buffer;
 
-  ESP32_GREY_DMA_STORAGE_TYPE * __restrict target_buf = _frame_buffers[buf_idx];
-
-  while (rows_mask != 0) {
-    const int sr = __builtin_ctz(rows_mask);
-    rows_mask &= (rows_mask - 1U);
-
-    uint64_t lo_mask = dirty_mask.lo[sr];
-    uint32_t hi_mask = dirty_mask.hi[sr];
-    dirty_mask.lo[sr] = 0;
-    dirty_mask.hi[sr] = 0;
-
+  for (int sr = 0; sr < PANEL_SCAN_LINES; ++sr) {
     const size_t row_offset = static_cast<size_t>(sr) * MBI_ENTRIES_PER_ROW;
     const Rgb8 * __restrict row0 = pixel_buffer[sr];
     const Rgb8 * __restrict row1 = pixel_buffer[sr + PANEL_SCAN_LINES];
@@ -488,29 +435,13 @@ MbiDmaInterface::renderDirtyToDMA_14bit(
     const Rgb8 * __restrict row3 =
         has_q3 ? pixel_buffer[sr + 3 * PANEL_SCAN_LINES] : nullptr;
 
-    while (lo_mask != 0) {
-      const int mx = __builtin_ctzll(lo_mask);
-      lo_mask &= (lo_mask - 1ULL);
-      uint32_t *dst32 = reinterpret_cast<uint32_t *>(
-          &target_buf[row_offset + s_col_dma_offset[mx]]);
-      transposeAndStoreQuartet14Bit(row0, row1, row2, row3, mx, dst32);
-    }
-
-    while (hi_mask != 0) {
-      const int mx = 64 + __builtin_ctz(hi_mask);
-      hi_mask &= (hi_mask - 1U);
+    // Skip unused dummy columns mx = 0, 1 on the left.
+    for (int mx = 2; mx < PANEL_MBI_RES_X; ++mx) {
       uint32_t *dst32 = reinterpret_cast<uint32_t *>(
           &target_buf[row_offset + s_col_dma_offset[mx]]);
       transposeAndStoreQuartet14Bit(row0, row1, row2, row3, mx, dst32);
     }
   }
-}
-
-void MbiDmaInterface::renderLinearBufferToDMA_14bit(
-    const Rgb8 (*pixel_buffer)[PANEL_PHY_RES_X + 2]) {
-  MbiDirtyMask all_dirty;
-  all_dirty.markAllDirty();
-  renderDirtyToDMA_14bit(pixel_buffer, _back_buf_idx, all_dirty);
 }
 
 // Always compiled (even with OPTIMIZE_FOR_SPEED) so standalone tests such as
@@ -550,17 +481,12 @@ void MbiDmaInterface::setPixel(uint8_t x, uint8_t y,
 }
 
 esp_err_t MbiDmaInterface::sendFrame() {
-  return sendFrameBuffer(_back_buf_idx);
-}
-
-esp_err_t MbiDmaInterface::sendFrameBuffer(uint8_t buf_idx) {
-  if (!_ready || buf_idx >= _buffer_count || _frame_buffers[buf_idx] == nullptr) {
-    ESP_LOGE(TAG, "sendFrameBuffer(%u): DMA bus/buffer not initialised", (unsigned)buf_idx);
+  if (!_ready || _frame_buffer == nullptr) {
+    ESP_LOGE(TAG, "sendFrame(): DMA bus/buffer not initialised");
     return ESP_ERR_INVALID_STATE;
   }
 
-  const esp_err_t grey_ret =
-      _bus.send_stuff_once(_frame_buffers[buf_idx], _frame_bytes, true);
+  const esp_err_t grey_ret = _bus.send_stuff_once(_frame_buffer, _frame_bytes, true);
   if (grey_ret != ESP_OK) {
     ESP_LOGE(TAG, "greyscale LCD DMA transfer failed: %s (%d)",
              esp_err_to_name(grey_ret), (int)grey_ret);
@@ -568,8 +494,8 @@ esp_err_t MbiDmaInterface::sendFrameBuffer(uint8_t buf_idx) {
   return grey_ret;
 }
 
-void MbiDmaInterface::restoreLatchBitsForBuffer(ESP32_GREY_DMA_STORAGE_TYPE *buf) {
-  if (buf == nullptr) {
+void MbiDmaInterface::restoreFrameLatchBits() {
+  if (_frame_buffer == nullptr) {
     return;
   }
   for (size_t row = 0; row < PANEL_SCAN_LINES; ++row) {
@@ -577,22 +503,15 @@ void MbiDmaInterface::restoreLatchBitsForBuffer(ESP32_GREY_DMA_STORAGE_TYPE *buf
       const size_t latch_pos = row * MBI_ENTRIES_PER_ROW +
                                chan * MBI_ENTRIES_PER_IC +
                                MBI_ENTRIES_PER_IC - 1;
-      buf[latch_pos] |= (ESP32_GREY_DMA_STORAGE_TYPE)BIT_LAT;
+      _frame_buffer[latch_pos] |= (ESP32_GREY_DMA_STORAGE_TYPE)BIT_LAT;
     }
-  }
-}
-
-void MbiDmaInterface::restoreFrameLatchBits() {
-  for (uint8_t i = 0; i < _buffer_count; ++i) {
-    restoreLatchBitsForBuffer(_frame_buffers[i]);
   }
 }
 
 void MbiDmaInterface::resetFrameBuffer() {
-  for (uint8_t i = 0; i < _buffer_count; ++i) {
-    if (_frame_buffers[i] != nullptr) {
-      memset(_frame_buffers[i], 0, _frame_bytes);
-      restoreLatchBitsForBuffer(_frame_buffers[i]);
-    }
+  if (_frame_buffer == nullptr) {
+    return;
   }
+  memset(_frame_buffer, 0, _frame_bytes);
+  restoreFrameLatchBits();
 }
